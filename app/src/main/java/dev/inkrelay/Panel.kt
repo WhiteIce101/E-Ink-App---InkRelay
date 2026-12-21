@@ -120,7 +120,17 @@ class Panel(
         write(8, direction)
         write(9, mode)
         write(14, 1)
-        write(13, 1)
+        runCatching { read(0x0D) }.onSuccess { config ->
+            val level = (config shr 4) and 0x03
+            val bits = level.toString(2).padStart(2, '0')
+            val thresholdUa = intArrayOf(500, 1250, 2500, 5000)[level]
+            val powerCheckEnabled = config and 0x04 != 0
+            log("Peripheral_Config before LDO setup=%02X PW_LV=%s threshold=%d µA PWCHK_EN=%d"
+                .format(config, bits, thresholdUa, if (powerCheckEnabled) 1 else 0))
+        }.onFailure { error ->
+            log("Peripheral_Config read failed: ${error.javaClass.simpleName}: ${error.message}")
+        }
+        write(0x0D, 1)
         val deadline = System.nanoTime() + 15_000_000_000L
         while (read(1) and 0x10 == 0) {
             check(System.nanoTime() < deadline) { "電源未就緒，請調整手機位置" }

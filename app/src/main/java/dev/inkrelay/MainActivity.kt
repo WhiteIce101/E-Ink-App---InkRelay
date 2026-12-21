@@ -595,6 +595,12 @@ class MainActivity : Activity() {
             if (session != token || !claimed.compareAndSet(false, true)) return@enableReaderMode
             worker.execute {
                 if (session != token) return@execute
+                val startedAt = android.os.SystemClock.elapsedRealtime()
+                val log: (String) -> Unit = { message ->
+                    val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
+                    android.util.Log.d("InkRelayNfc", "session=$token +${elapsed}ms $message")
+                }
+                log("transfer started")
                 val outcome = runCatching {
                     val link = checkNotNull(NfcA.get(tag)) { "找不到 NFC-A" }
                     connected = link
@@ -602,7 +608,7 @@ class MainActivity : Activity() {
                         it.connect()
                         it.timeout = 1500
                         check(it.maxTransceiveLength >= 65) { "手機不支援 65-byte NFC 傳輸" }
-                        Panel { frame ->
+                        Panel(log) { frame ->
                             check(session == token)
                             link.transceive(frame)
                         }.send(bytes) { count, message ->
@@ -615,6 +621,10 @@ class MainActivity : Activity() {
                         }
                     }
                 }
+                outcome.fold(
+                    { log("transfer complete") },
+                    { log("transfer stopped: ${it.javaClass.simpleName}: ${it.message}") },
+                )
                 connected = null
                 runOnUiThread {
                     if (session != token) return@runOnUiThread

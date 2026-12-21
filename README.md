@@ -12,6 +12,18 @@ Traditional Chinese.
 3. Tap the NFC send button and hold the phone near the display's NFC coil until
    the transfer finishes, then check the display.
 
+## NFC transfer logs
+
+Enable USB debugging on your phone, connect it over USB, and run this command
+in PowerShell before starting an NFC transfer:
+
+```powershell
+& "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" logcat -s InkRelayNfc:D
+```
+
+The log shows packet timing, SIC4310 power status and TxRU replies, and STM8
+acknowledgements. Press Ctrl+C to stop viewing the log.
+
 ## Build
 
 Use JDK 17 and Android SDK 35. Set your SDK location through `ANDROID_HOME` or

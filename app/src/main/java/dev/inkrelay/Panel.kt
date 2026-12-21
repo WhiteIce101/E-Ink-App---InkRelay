@@ -101,10 +101,11 @@ class Panel(private val exchange: (ByteArray) -> ByteArray) {
                     while (read(1) and 0x10 == 0 && System.nanoTime() < waitEnd) {
                         Thread.sleep(10)
                     }
-                    continuend
+                    continue
                 }
-            check(status == 0x1A || status == 0x0A) {
-                "第 ${index + 1} 包回應 " + response.joinToString(" ") { "%02X".format(it) }
+                error(
+                    "第 ${index + 1} 包回應 " + response.joinToString(" ") { "%02X".format(it) }
+                )
             }
             update(index + 1, "傳送中，請保持手機貼近線圈")
         }

@@ -405,7 +405,7 @@ class MainActivity : Activity() {
                     if (session != token) return@runOnUiThread
                     nfc.disableReaderMode(this)
                     controls(false)
-                    status.text = outcome.fold({ "97 包已送出，請確認面板畫面。" },
+                    status.text = outcome.fold({ "97 包均經 MCU 確認，請確認面板畫面。" },
                         { "已送 ${progress.progress} 包 · ${it.message ?: it.javaClass.simpleName}。移開手機後重試。" })
                 }
             }

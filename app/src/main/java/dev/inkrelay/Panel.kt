@@ -39,7 +39,58 @@ class Panel(private val exchange: (ByteArray) -> ByteArray) {
 
     private fun write(register: Int, value: Int) {
         val status = command(0xB6, register, value).first().toInt() and 255
-        check(status == 0x1A || status == 0x0A) { "寫入 %02X 回應 %02X".format(register, status) }
+        // Power warnings may accompany a successful register write.
+        check(isAck(status) || (isPowerFault(status) && read(register) == value)) {
+            "寫入 %02X 回應 %02X".format(register, status)
+        }
+    }
+
+    private fun isAck(status: Int) = status == 0x1A || status == 0x0A
+
+    private fun isPowerFault(status: Int) =
+        status and 0x80 != 0 && status and 0x47 == 0 && status and 0x38 != 0
+
+    private fun waitForPowerReady(timeoutMs: Long, stage: String) {
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        var last = byteArrayOf()
+        do {
+            last = command(0xB5, 1)
+            // Power_Status bits 2 and 3 indicate XVDD and UART readiness.
+            if (last.size >= 2 && last[1].toInt() and 0x1F == last[1].toInt() &&
+                last[1].toInt() and 0x0C == 0x0C) {
+                command(0xB4, 0x38)
+                val verified = command(0xB5, 1)
+                if (verified.size >= 2 && isAck(verified[0].toInt() and 255) &&
+                    verified[1].toInt() and 0x0C == 0x0C) return
+                last = verified
+            }
+            Thread.sleep(20)
+        } while (System.nanoTime() < deadline)
+        error("$stage NFC 電力或 UART 未就緒，請調整手機位置。狀態 " +
+            last.joinToString(" ") { "%02X".format(it) })
+    }
+
+    private fun waitForPacketAck(index: Int) {
+        // TxRU only confirms receipt by the SIC4310. The STM8 sends 2E
+        // after processing the packet (or 1F when its checksum is invalid).
+        val deadline = System.nanoTime() + 10_000_000_000L
+        while (true) {
+            val reply = command(0xB2, 0)
+            val status = reply[0].toInt() and 255
+            check(isAck(status) || (status and 0x80 != 0 && status and 0x45 == 0)) {
+                "第 ${index + 1} 包 MCU 回應錯誤 %02X".format(status)
+            }
+            if (status and 0x80 == 0 || status and 2 == 0) {
+                val data = reply.drop(1).map { it.toInt() and 255 }
+                check(0x1F !in data) { "第 ${index + 1} 包 MCU 校驗失敗" }
+                if (0x2E in data) return
+            }
+            if (status and 0x80 != 0 && status and 0x38 != 0) {
+                waitForPowerReady(2_000, "第 ${index + 1} 包")
+            }
+            check(System.nanoTime() < deadline) { "第 ${index + 1} 包 MCU 未確認，請移開手機後重試" }
+            Thread.sleep(5)
+        }
     }
 
     fun send(image: ByteArray, update: (Int, String) -> Unit) {
@@ -54,9 +105,10 @@ class Panel(private val exchange: (ByteArray) -> ByteArray) {
         write(9, mode)
         write(14, 1)
         write(13, 1)
-        val deadline = System.nanoTime() + 8_000_000_000L
+        val deadline = System.nanoTime() + 15_000_000_000L
         while (read(1) and 0x10 == 0) {
             check(System.nanoTime() < deadline) { "電源未就緒，請調整手機位置" }
+            Thread.sleep(20)
         }
         command(0xB4, 255)
         // GPIO3 wakes the STM8. GPIO7 is the MCU's ready signal.
@@ -71,16 +123,31 @@ class Panel(private val exchange: (ByteArray) -> ByteArray) {
         update(0, "喚醒 STM8")
         val oldTime = read(3)
         write(3, 8)
-        wake(direction, mode)
-        wake(direction, mode)
-        val id = command(0xB3, 0x13)
-        if (oldTime != 8) write(3, oldTime)
+        val id = try {
+            wake(direction, mode)
+            Thread.sleep(30)
+            wake(direction, mode)
+            Thread.sleep(30)
+            var reply = command(0xB3, 0x13)
+            repeat(2) {
+                if (reply.size >= 2 && reply.last().toInt() == 0x31) return@repeat
+                Thread.sleep(30)
+                wake(direction, mode)
+                Thread.sleep(30)
+                reply = command(0xB3, 0x13)
+            }
+            reply
+        } finally {
+            if (oldTime != 8) write(3, oldTime)
+        }
         check(id.size >= 2 && id.last().toInt() == 0x31) {
             "STM8 ID 預期 31，收到 " + id.joinToString(" ") { "%02X".format(it) }
         }
         write(8, direction and 0x76)
         write(9, mode and 0x76)
         wake(direction and 0x76, mode and 0x76)
+        update(0, "等待面板電力與 UART 就緒")
+        waitForPowerReady(8_000, "傳送前")
         for (index in 0 until COUNT) {
             val limit = if (index == 2) 1000 else 100
             var polls = 0
@@ -88,24 +155,15 @@ class Panel(private val exchange: (ByteArray) -> ByteArray) {
                 check(++polls <= limit) { "第 ${index + 1} 包等待 GPIO7 逾時" }
                 Thread.sleep(5)
             }
-            var retries = 0
-            while (true) {
-                val response = exchange(frame(image, index))
-                val status = response.firstOrNull()?.toInt()?.and(255)
-                if (status == 0x1A || status == 0x0A) break
-
-                // 收到 0x90 等 XVDD_DROP (bit 4) 時，清除旗標並等待電源恢復後重試
-                if (status != null && (status and 0x10) != 0 && ++retries <= 5) {
-                    command(0xB4, 255) // Clear_Flag
-                    val waitEnd = System.nanoTime() + 1_000_000_000L
-                    while (read(1) and 0x10 == 0 && System.nanoTime() < waitEnd) {
-                        Thread.sleep(10)
-                    }
-                    continuend
-                }
-            check(status == 0x1A || status == 0x0A) {
+            val response = exchange(frame(image, index))
+            val status = response.firstOrNull()?.toInt()?.and(255)
+            check(status != null && (isAck(status) || isPowerFault(status))) {
                 "第 ${index + 1} 包回應 " + response.joinToString(" ") { "%02X".format(it) }
             }
+            // Power errors may still mean the data was forwarded to the MCU.
+            // Wait for its acknowledgement, never resend an ambiguous packet.
+            if (isPowerFault(status)) waitForPowerReady(2_000, "第 ${index + 1} 包")
+            waitForPacketAck(index)
             update(index + 1, "傳送中，請保持手機貼近線圈")
         }
     }

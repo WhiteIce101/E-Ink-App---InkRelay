@@ -159,6 +159,24 @@ class Panel(private val exchange: (ByteArray) -> ByteArray) {
             val status = response.firstOrNull()?.toInt()?.and(255)
             check(status != null && (isAck(status) || isPowerFault(status))) {
                 "第 ${index + 1} 包回應 " + response.joinToString(" ") { "%02X".format(it) }
+            var retries = 0
+            while (true) {
+                val response = exchange(frame(image, index))
+                val status = response.firstOrNull()?.toInt()?.and(255)
+                if (status == 0x1A || status == 0x0A) break
+
+                // 收到 0x90 等 XVDD_DROP (bit 4) 時，清除旗標並等待電源恢復後重試
+                if (status != null && (status and 0x10) != 0 && ++retries <= 5) {
+                    command(0xB4, 255) // Clear_Flag
+                    val waitEnd = System.nanoTime() + 1_000_000_000L
+                    while (read(1) and 0x10 == 0 && System.nanoTime() < waitEnd) {
+                        Thread.sleep(10)
+                    }
+                    continue
+                }
+                error(
+                    "第 ${index + 1} 包回應 " + response.joinToString(" ") { "%02X".format(it) }
+                )
             }
             // Power errors may still mean the data was forwarded to the MCU.
             // Wait for its acknowledgement, never resend an ambiguous packet.

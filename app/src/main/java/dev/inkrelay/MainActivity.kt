@@ -1,6 +1,7 @@
 package dev.inkrelay
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.graphics.*
 import android.nfc.NfcAdapter
@@ -338,6 +339,27 @@ class MainActivity : Activity() {
             page.addView(this, -1, dp(20))
         }
         status = label("選擇相片後，可拖曳或雙指縮放調整構圖。", 16f)
+        button("查看上次 NFC 電源狀態", ink).setOnClickListener {
+            val trace = getPreferences(MODE_PRIVATE).getString("power_status_trace", "").orEmpty()
+            val samples = trace.lineSequence().mapNotNull { line ->
+                val time = line.substringBefore(',').toLongOrNull()
+                val flags = line.substringAfter(',', "").toIntOrNull()
+                if (time == null || flags == null) null else PowerStatusSample(time, flags)
+            }.toList()
+            val dialog = AlertDialog.Builder(this)
+                .setTitle("NFC 電源狀態")
+                .setPositiveButton("關閉", null)
+            if (samples.isEmpty()) {
+                dialog.setMessage("傳送圖片後，這裡會顯示讀到的電源狀態。")
+            } else {
+                dialog.setMessage("每個點代表一次讀取。1 = 就緒，0 = 未就緒。時間從開始傳送計算。")
+                dialog.setView(PowerStatusPlot(this, samples))
+            }
+            dialog.show()
+        }
+        button("讀取板上 EEPROM", ink).setOnClickListener {
+            if (!armed) scanEeprom()
+        }
         controls(false)
     }
 
@@ -370,9 +392,9 @@ class MainActivity : Activity() {
         posMidBtn.alpha = textAlpha
         posBotBtn.alpha = textAlpha
         textStyleBtn.alpha = textAlpha
-        send.isEnabled = image != null
+        send.isEnabled = active || image != null
         send.alpha = if (send.isEnabled) 1f else 0.4f
-        send.text = if (active) "取消傳送" else "用 NFC 傳送"
+        send.text = if (active) "取消 NFC 操作" else "用 NFC 傳送"
         window.decorView.keepScreenOn = active
     }
 
@@ -579,6 +601,61 @@ class MainActivity : Activity() {
         return bitmap to bytes
     }
 
+    private fun scanEeprom(expectedId: ByteArray? = null, expectedMemory: ByteArray? = null) {
+        val nfc = adapter
+        if (nfc == null || !nfc.isEnabled) {
+            status.text = "請確認手機支援 NFC 並在設定開啟 NFC。"
+            return
+        }
+        val flags = getPreferences(MODE_PRIVATE).getString("power_status_trace", "").orEmpty()
+            .lineSequence().mapNotNull { it.substringAfter(',', "").toIntOrNull() }.toList()
+        val token = ++session
+        claimed.set(false)
+        controls(true)
+        status.text = if (expectedId == null) "請將手機貼近 DV4310-EI 以讀取 EEPROM。"
+            else "請再次貼近剛才的 DV4310-EI，以寫入電源紀錄。"
+        nfc.enableReaderMode(this, { tag ->
+            if (session != token || !claimed.compareAndSet(false, true)) return@enableReaderMode
+            worker.execute {
+                if (session != token) return@execute
+                val result = runCatching {
+                    check(expectedId == null || expectedId.contentEquals(tag.id)) { "請使用剛才讀取的板子。" }
+                    val link = checkNotNull(NfcA.get(tag)) { "找不到 NFC-A" }
+                    connected = link
+                    link.use {
+                        it.connect()
+                        val memory = PanelEeprom.read(it)
+                        if (expectedMemory == null) memory else {
+                            check(session == token && expectedMemory.contentEquals(memory)) {
+                                "EEPROM 已變更，請重新讀取。"
+                            }
+                            PanelEeprom.save(it, memory, flags.first(), flags.last())
+                        }
+                    }
+                }
+                connected = null
+                runOnUiThread {
+                    if (session != token) return@runOnUiThread
+                    nfc.disableReaderMode(this)
+                    controls(false)
+                    val memory = result.getOrElse {
+                        status.text = it.message ?: "EEPROM 操作失敗。"
+                        return@runOnUiThread
+                    }
+                    status.text = if (expectedMemory == null) "已讀取 EEPROM。" else "已寫入並驗證 EEPROM 紀錄。"
+                    val dialog = AlertDialog.Builder(this)
+                        .setTitle("板上 EEPROM")
+                        .setMessage(PanelEeprom.describe(memory))
+                        .setPositiveButton("關閉", null)
+                    if (expectedMemory == null && flags.isNotEmpty() && PanelEeprom.canSave(memory)) {
+                        dialog.setNeutralButton("寫入電源紀錄") { _, _ -> scanEeprom(tag.id, memory) }
+                    }
+                    dialog.show()
+                }
+            }
+        }, NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK, null)
+    }
+
     private fun startTransfer() {
         val bytes = image ?: return
         val nfc = adapter
@@ -596,6 +673,7 @@ class MainActivity : Activity() {
             worker.execute {
                 if (session != token) return@execute
                 val startedAt = android.os.SystemClock.elapsedRealtime()
+                val powerTrace = StringBuilder()
                 val log: (String) -> Unit = { message ->
                     val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
                     android.util.Log.d("InkRelayNfc", "session=$token +${elapsed}ms $message")
@@ -608,7 +686,10 @@ class MainActivity : Activity() {
                         it.connect()
                         it.timeout = 1500
                         check(it.maxTransceiveLength >= 65) { "手機不支援 65-byte NFC 傳輸" }
-                        Panel(log) { frame ->
+                        Panel(log, onPowerStatus = { flags ->
+                            val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
+                            powerTrace.append(elapsed).append(',').append(flags).append('\n')
+                        }) { frame ->
                             check(session == token)
                             link.transceive(frame)
                         }.send(bytes) { count, message ->
@@ -625,6 +706,11 @@ class MainActivity : Activity() {
                     { log("transfer complete") },
                     { log("transfer stopped: ${it.javaClass.simpleName}: ${it.message}") },
                 )
+                if (powerTrace.isNotEmpty()) {
+                    getPreferences(MODE_PRIVATE).edit()
+                        .putString("power_status_trace", powerTrace.toString())
+                        .apply()
+                }
                 connected = null
                 runOnUiThread {
                     if (session != token) return@runOnUiThread

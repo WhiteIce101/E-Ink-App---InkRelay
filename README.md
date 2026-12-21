@@ -14,6 +14,10 @@ Traditional Chinese.
 
 ## NFC transfer logs
 
+After sending an image, tap **查看上次 NFC 電源狀態** to view the SCAP, XVDD,
+and UART readiness flags from the last transfer with recorded samples. Each dot
+represents one register read. The timeline ends at the last read.
+
 Enable USB debugging on your phone, connect it over USB, and run this command
 in PowerShell before starting an NFC transfer:
 
@@ -23,6 +27,12 @@ in PowerShell before starting an NFC transfer:
 
 The log shows packet timing, SIC4310 power status and TxRU replies, and STM8
 acknowledgements. Press Ctrl+C to stop viewing the log.
+
+Tap **讀取板上 EEPROM** and hold the phone near the board to view pages
+`00`–`33` in hex. If the tag is unformatted and contains no other user data,
+**寫入電源紀錄** saves the first and last Power_Status flag values from the
+latest transfer on page `33`. Tap the same board again to write and verify
+the record.
 
 ## Build
 

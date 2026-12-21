@@ -2,6 +2,7 @@ package dev.inkrelay
 
 class Panel(
     private val log: (String) -> Unit = {},
+    private val onPowerStatus: (Int) -> Unit = {},
     private val exchange: (ByteArray) -> ByteArray,
 ) {
     companion object {
@@ -32,6 +33,7 @@ class Panel(
         val result = exchange(ByteArray(bytes.size) { bytes[it].toByte() })
         if (bytes[0] == 0xB5 && bytes[1] == 1) {
             log("Power_Status reply=${hex(result)}")
+            if (result.size >= 2) onPowerStatus(result[1].toInt() and 255)
         }
         check(result.isNotEmpty()) { "SIC4310 沒有回應" }
         return result

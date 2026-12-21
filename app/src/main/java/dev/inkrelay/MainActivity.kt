@@ -339,6 +339,19 @@ class MainActivity : Activity() {
             page.addView(this, -1, dp(20))
         }
         status = label("選擇相片後，可拖曳或雙指縮放調整構圖。", 16f)
+        button("測試 NFC 上電門檻", ink).setOnClickListener {
+            if (armed) return@setOnClickListener
+            if (image == null) {
+                status.text = "請先選擇測試圖片。"
+                return@setOnClickListener
+            }
+            val levels = Panel.POWER_THRESHOLDS_UA.map { "$it µA" }.toTypedArray()
+            AlertDialog.Builder(this)
+                .setTitle("選擇 PW_LV 測試門檻")
+                .setItems(levels) { _, level -> startTransfer(level) }
+                .setNegativeButton("取消", null)
+                .show()
+        }
         button("查看上次 NFC 電源狀態", ink).setOnClickListener {
             val trace = getPreferences(MODE_PRIVATE).getString("power_status_trace", "").orEmpty()
             val samples = trace.lineSequence().mapNotNull { line ->
@@ -656,7 +669,7 @@ class MainActivity : Activity() {
         }, NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK, null)
     }
 
-    private fun startTransfer() {
+    private fun startTransfer(powerLevel: Int? = null) {
         val bytes = image ?: return
         val nfc = adapter
         if (nfc == null || !nfc.isEnabled) {
@@ -692,7 +705,7 @@ class MainActivity : Activity() {
                         }) { frame ->
                             check(session == token)
                             link.transceive(frame)
-                        }.send(bytes) { count, message ->
+                        }.send(bytes, powerLevel) { count, message ->
                             runOnUiThread {
                                 if (token == session) {
                                     progress.progress = count

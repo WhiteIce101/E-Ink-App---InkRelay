@@ -10,6 +10,7 @@ class Panel(
         const val HEIGHT = 176
         const val SIZE = WIDTH * HEIGHT / 8
         const val COUNT = (SIZE + 59) / 60
+        val POWER_THRESHOLDS_UA = listOf(500, 1250, 2500, 5000)
 
         fun frame(image: ByteArray, index: Int): ByteArray {
             require(image.size == SIZE && index in 0 until COUNT)
@@ -109,8 +110,9 @@ class Panel(
         }
     }
 
-    fun send(image: ByteArray, update: (Int, String) -> Unit) {
+    fun send(image: ByteArray, powerLevel: Int? = null, update: (Int, String) -> Unit) {
         require(image.size == SIZE)
+        require(powerLevel == null || powerLevel in POWER_THRESHOLDS_UA.indices)
         update(0, "檢查面板電源")
         read(1)
         command(0xB4, 255)
@@ -123,16 +125,29 @@ class Panel(
         runCatching { read(0x0D) }.onSuccess { config ->
             val level = (config shr 4) and 0x03
             val bits = level.toString(2).padStart(2, '0')
-            val thresholdUa = intArrayOf(500, 1250, 2500, 5000)[level]
+            val thresholdUa = POWER_THRESHOLDS_UA[level]
             val powerCheckEnabled = config and 0x04 != 0
             log("Peripheral_Config before LDO setup=%02X PW_LV=%s threshold=%d µA PWCHK_EN=%d"
                 .format(config, bits, thresholdUa, if (powerCheckEnabled) 1 else 0))
         }.onFailure { error ->
             log("Peripheral_Config read failed: ${error.javaClass.simpleName}: ${error.message}")
         }
-        write(0x0D, 1)
+        if (powerLevel == null) {
+            write(0x0D, 1)
+        } else {
+            // Turn the LDO off before testing a fresh startup with power qualification enabled.
+            val config = (powerLevel shl 4) or 0x05
+            log("PW_LV test requested level=${powerLevel.toString(2).padStart(2, '0')} " +
+                "threshold=${POWER_THRESHOLDS_UA[powerLevel]} uA")
+            write(0x0D, config)
+            write(0x0D, config or 0x02)
+            val verified = read(0x0D)
+            log("PW_LV test Peripheral_Config readback=%02X".format(verified))
+            check((verified and 0x37) == (config or 0x02)) { "PW_LV 測試設定未生效" }
+        }
         val deadline = System.nanoTime() + 15_000_000_000L
-        while (read(1) and 0x10 == 0) {
+        val readyMask = if (powerLevel == null) 0x10 else 0x16 // SCAP, plus XVDD and reserve power in a test.
+        while ((read(1) and readyMask) != readyMask) {
             check(System.nanoTime() < deadline) { "電源未就緒，請調整手機位置" }
             Thread.sleep(20)
         }

@@ -6,6 +6,8 @@ import android.graphics.*
 import android.nfc.NfcAdapter
 import android.nfc.tech.NfcA
 import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -28,8 +30,19 @@ class MainActivity : Activity() {
     private lateinit var centerBtn: Button
     private lateinit var zoomBar: SeekBar
     private lateinit var zoomLabel: TextView
+    private lateinit var textInput: EditText
+    private lateinit var textSizeBar: SeekBar
+    private lateinit var textSizeLabel: TextView
+    private lateinit var posTopBtn: Button
+    private lateinit var posMidBtn: Button
+    private lateinit var posBotBtn: Button
+    private lateinit var textStyleBtn: Button
     private var image: ByteArray? = null
     private var originalPhoto: Bitmap? = null
+    private var overlayText = ""
+    private var textSizePx = 20f
+    private var textPosition = 2 // 0 = top, 1 = center, 2 = bottom
+    private var textStyle = 0    // 0 = 黑字白邊, 1 = 白字黑邊, 2 = 白底黑字
     private var zoom = 1f       // 1f = base cover/fill scale (or fit scale)
     private var panX = 0f       // offset in target 264x176 px
     private var panY = 0f
@@ -201,6 +214,105 @@ class MainActivity : Activity() {
             })
             zoomRow.addView(this, LinearLayout.LayoutParams(0, -2, 1f))
         }
+        textInput = EditText(this).apply {
+            hint = "加上文字（選填，可換行）"
+            textSize = 14f
+            setTextColor(ink)
+            setHintTextColor(Color.rgb(120, 140, 136))
+            minLines = 1
+            maxLines = 3
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.WHITE)
+                setStroke(dp(1), Color.rgb(200, 212, 208))
+                cornerRadius = dp(10).toFloat()
+            }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    if (armed) return
+                    overlayText = s?.toString() ?: ""
+                    scheduleRender()
+                }
+            })
+            page.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        }
+        val textOptRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            page.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        }
+        fun textOptButton(title: String, weight: Float, marginEnd: Int) = Button(this).apply {
+            text = title
+            setTextColor(ink)
+            textSize = 13f
+            minHeight = dp(38)
+            setPadding(0, 0, 0, 0)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.WHITE)
+                setStroke(dp(1), Color.rgb(200, 212, 208))
+                cornerRadius = dp(10).toFloat()
+            }
+            textOptRow.addView(this, LinearLayout.LayoutParams(0, dp(38), weight).apply {
+                this.marginEnd = dp(marginEnd)
+            })
+        }
+        posTopBtn = textOptButton("上", 1f, 6)
+        posMidBtn = textOptButton("中", 1f, 6)
+        posBotBtn = textOptButton("下", 1f, 8)
+        textStyleBtn = textOptButton("黑字白邊", 1.8f, 0)
+        fun refreshTextButtons() {
+            val activeBg = Color.rgb(218, 236, 232)
+            listOf(posTopBtn, posMidBtn, posBotBtn).forEachIndexed { idx, btn ->
+                btn.background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(if (idx == textPosition) activeBg else Color.WHITE)
+                    setStroke(dp(1), if (idx == textPosition) teal else Color.rgb(200, 212, 208))
+                    cornerRadius = dp(10).toFloat()
+                }
+            }
+            textStyleBtn.text = when (textStyle) {
+                0 -> "黑字白邊"
+                1 -> "白字黑邊"
+                else -> "白底黑字"
+            }
+        }
+        posTopBtn.setOnClickListener { textPosition = 0; refreshTextButtons(); scheduleRender() }
+        posMidBtn.setOnClickListener { textPosition = 1; refreshTextButtons(); scheduleRender() }
+        posBotBtn.setOnClickListener { textPosition = 2; refreshTextButtons(); scheduleRender() }
+        textStyleBtn.setOnClickListener {
+            textStyle = (textStyle + 1) % 3
+            refreshTextButtons()
+            scheduleRender()
+        }
+        refreshTextButtons()
+        val textSizeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            page.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
+        }
+        textSizeLabel = TextView(this).apply {
+            text = "字級 ${textSizePx.toInt()}px"
+            textSize = 13f
+            setTextColor(ink)
+            textSizeRow.addView(this, LinearLayout.LayoutParams(dp(78), -2))
+        }
+        textSizeBar = SeekBar(this).apply {
+            max = 38 // 10..48
+            progress = (textSizePx - 10f).toInt()
+            progressTintList = android.content.res.ColorStateList.valueOf(teal)
+            thumbTintList = android.content.res.ColorStateList.valueOf(teal)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, value: Int, fromUser: Boolean) {
+                    if (!fromUser || armed) return
+                    textSizePx = (10 + value).toFloat()
+                    textSizeLabel.text = "字級 ${textSizePx.toInt()}px"
+                    scheduleRender()
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+            })
+            textSizeRow.addView(this, LinearLayout.LayoutParams(0, -2, 1f))
+        }
         fun button(title: String, color: Int) = Button(this).apply {
             text = title
             setTextColor(Color.WHITE)
@@ -243,6 +355,21 @@ class MainActivity : Activity() {
         centerBtn.alpha = editAlpha
         zoomBar.alpha = editAlpha
         zoomLabel.alpha = editAlpha
+        val textEnabled = !active
+        textInput.isEnabled = textEnabled
+        textSizeBar.isEnabled = textEnabled
+        posTopBtn.isEnabled = textEnabled
+        posMidBtn.isEnabled = textEnabled
+        posBotBtn.isEnabled = textEnabled
+        textStyleBtn.isEnabled = textEnabled
+        val textAlpha = if (textEnabled) 1f else 0.4f
+        textInput.alpha = textAlpha
+        textSizeBar.alpha = textAlpha
+        textSizeLabel.alpha = textAlpha
+        posTopBtn.alpha = textAlpha
+        posMidBtn.alpha = textAlpha
+        posBotBtn.alpha = textAlpha
+        textStyleBtn.alpha = textAlpha
         send.isEnabled = image != null
         send.alpha = if (send.isEnabled) 1f else 0.4f
         send.text = if (active) "取消傳送" else "用 NFC 傳送"
@@ -275,14 +402,28 @@ class MainActivity : Activity() {
     }
 
     private fun scheduleRender() {
-        val photo = originalPhoto ?: return
+        val photo = originalPhoto
+        val text = overlayText
+        if (photo == null && text.isBlank()) {
+            renderVersion.incrementAndGet()
+            image = null
+            preview.setImageBitmap(Bitmap.createBitmap(Panel.WIDTH, Panel.HEIGHT, Bitmap.Config.ARGB_8888))
+            if (!armed) {
+                send.isEnabled = false
+                send.alpha = 0.4f
+            }
+            return
+        }
         val currentZoom = zoom
         val currentPanX = panX
         val currentPanY = panY
+        val currentTextSize = textSizePx
+        val currentTextPos = textPosition
+        val currentTextStyle = textStyle
         val version = renderVersion.incrementAndGet()
         worker.execute {
             if (renderVersion.get() != version || isDestroyed) return@execute
-            val (bitmap, bytes) = render(photo, currentZoom, currentPanX, currentPanY)
+            val (bitmap, bytes) = render(photo, currentZoom, currentPanX, currentPanY, text, currentTextSize, currentTextPos, currentTextStyle)
             runOnUiThread {
                 if (isDestroyed || renderVersion.get() != version) return@runOnUiThread
                 preview.setImageBitmap(bitmap)
@@ -312,7 +453,7 @@ class MainActivity : Activity() {
                     decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE)
                     decoder.setTargetSampleSize(maxOf(1, maxOf(info.size.width, info.size.height) / 1280))
                 }
-                photo to render(photo, 1f, 0f, 0f)
+                photo to render(photo, 1f, 0f, 0f, overlayText, textSizePx, textPosition, textStyle)
             }
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
@@ -332,33 +473,107 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun render(photo: Bitmap, zoomFactor: Float, offsetX: Float, offsetY: Float): Pair<Bitmap, ByteArray> {
+    private fun render(
+        photo: Bitmap?,
+        zoomFactor: Float,
+        offsetX: Float,
+        offsetY: Float,
+        text: String,
+        textSize: Float,
+        position: Int,
+        style: Int
+    ): Pair<Bitmap, ByteArray> {
         val w = Panel.WIDTH
         val h = Panel.HEIGHT
         val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        val baseScale = maxOf(w.toFloat() / photo.width, h.toFloat() / photo.height)
-        val scale = baseScale * zoomFactor
         val canvas = Canvas(bitmap)
         canvas.drawColor(Color.WHITE)
-        canvas.translate((w - photo.width * scale) / 2 + offsetX, (h - photo.height * scale) / 2 + offsetY)
-        canvas.scale(scale, scale)
-        canvas.drawBitmap(photo, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
-        val gray = FloatArray(w * h) {
-            val c = bitmap.getPixel(it % w, it / w)
-            (Color.red(c) + Color.green(c) + Color.blue(c)) / 3f
-        }
         val bytes = ByteArray(Panel.SIZE)
-        for (i in gray.indices) {
-            val x = i % w
-            val white = gray[i] >= 128
-            bitmap.setPixel(x, i / w, if (white) Color.WHITE else Color.BLACK)
-            if (white) bytes[i / 8] = (bytes[i / 8].toInt() or (128 shr (i % 8))).toByte()
-            val error = (gray[i] - if (white) 255 else 0) / 16f
-            if (x < w - 1) gray[i + 1] += error * 7
-            if (i + w < gray.size) {
-                if (x > 0) gray[i + w - 1] += error * 3
-                gray[i + w] += error * 5
-                if (x < w - 1) gray[i + w + 1] += error
+        if (photo != null) {
+            val baseScale = maxOf(w.toFloat() / photo.width, h.toFloat() / photo.height)
+            val scale = baseScale * zoomFactor
+            canvas.save()
+            canvas.translate((w - photo.width * scale) / 2 + offsetX, (h - photo.height * scale) / 2 + offsetY)
+            canvas.scale(scale, scale)
+            canvas.drawBitmap(photo, 0f, 0f, Paint(Paint.FILTER_BITMAP_FLAG))
+            canvas.restore()
+            val gray = FloatArray(w * h) {
+                val c = bitmap.getPixel(it % w, it / w)
+                (Color.red(c) + Color.green(c) + Color.blue(c)) / 3f
+            }
+            for (i in gray.indices) {
+                val x = i % w
+                val white = gray[i] >= 128
+                bitmap.setPixel(x, i / w, if (white) Color.WHITE else Color.BLACK)
+                if (white) bytes[i / 8] = (bytes[i / 8].toInt() or (128 shr (i % 8))).toByte()
+                val error = (gray[i] - if (white) 255 else 0) / 16f
+                if (x < w - 1) gray[i + 1] += error * 7
+                if (i + w < gray.size) {
+                    if (x > 0) gray[i + w - 1] += error * 3
+                    gray[i + w] += error * 5
+                    if (x < w - 1) gray[i + w + 1] += error
+                }
+            }
+        } else {
+            bytes.fill(0xFF.toByte())
+        }
+        if (text.isNotBlank()) {
+            val overlay = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val oc = Canvas(overlay)
+            val lines = text.trimEnd().split("\n")
+            val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                this.textSize = textSize
+                typeface = Typeface.DEFAULT_BOLD
+                textAlign = Paint.Align.CENTER
+                color = if (style == 1) Color.WHITE else Color.BLACK
+            }
+            val fm = textPaint.fontMetrics
+            val lineHeight = fm.descent - fm.ascent
+            val totalHeight = lineHeight * lines.size
+            val margin = 8f
+            val blockTop = when (position) {
+                0 -> margin
+                1 -> (h - totalHeight) / 2f
+                else -> h - totalHeight - margin
+            }
+            if (style == 2) {
+                val maxLineWidth = lines.maxOfOrNull { textPaint.measureText(it) } ?: 0f
+                val bgPaint = Paint().apply { color = Color.WHITE }
+                val padX = 8f
+                val padY = 4f
+                val left = (w - maxLineWidth) / 2f - padX
+                val right = (w + maxLineWidth) / 2f + padX
+                oc.drawRect(left.coerceAtLeast(0f), (blockTop - padY).coerceAtLeast(0f),
+                    right.coerceAtMost(w.toFloat()), (blockTop + totalHeight + padY).coerceAtMost(h.toFloat()), bgPaint)
+            }
+            val strokePaint = if (style == 0 || style == 1) {
+                Paint(textPaint).apply {
+                    this.style = Paint.Style.STROKE
+                    strokeWidth = maxOf(2f, textSize / 5f)
+                    strokeJoin = Paint.Join.ROUND
+                    color = if (style == 0) Color.WHITE else Color.BLACK
+                }
+            } else null
+            lines.forEachIndexed { idx, line ->
+                val y = blockTop + idx * lineHeight - fm.ascent
+                strokePaint?.let { oc.drawText(line, w / 2f, y, it) }
+                oc.drawText(line, w / 2f, y, textPaint)
+            }
+            for (i in 0 until w * h) {
+                val x = i % w
+                val y = i / w
+                val c = overlay.getPixel(x, y)
+                if (Color.alpha(c) >= 128) {
+                    val white = (Color.red(c) + Color.green(c) + Color.blue(c)) / 3f >= 128f
+                    bitmap.setPixel(x, y, if (white) Color.WHITE else Color.BLACK)
+                    val byteIdx = i / 8
+                    val mask = 128 shr (i % 8)
+                    bytes[byteIdx] = if (white) {
+                        (bytes[byteIdx].toInt() or mask).toByte()
+                    } else {
+                        (bytes[byteIdx].toInt() and mask.inv()).toByte()
+                    }
+                }
             }
         }
         return bitmap to bytes

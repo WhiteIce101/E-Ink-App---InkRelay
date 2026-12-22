@@ -2,8 +2,13 @@ package dev.inkrelay
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.*
+import android.graphics.drawable.GradientDrawable
 import android.nfc.NfcAdapter
 import android.nfc.tech.NfcA
 import android.os.Bundle
@@ -12,40 +17,102 @@ import android.text.TextWatcher
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.view.View
 import android.widget.*
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : Activity() {
+    private enum class Page(val title: String, val subtitle: String) {
+        HOME("Ink Relay", "DV4310-EI · 264 × 176"),
+        TEXT("文字輸入", "排版並傳送文字至電子紙"),
+        IMAGE("圖片輸入", "選取相片、縮放與裁切"),
+        DEBUG("除錯與紀錄", "電源測試、圖表、EEPROM 與 Log"),
+    }
+
     private val worker = Executors.newSingleThreadExecutor()
     private val claimed = AtomicBoolean()
     private val adapter by lazy { NfcAdapter.getDefaultAdapter(this) }
-    private lateinit var preview: ImageView
-    private lateinit var status: TextView
-    private lateinit var progress: ProgressBar
-    private lateinit var choose: Button
-    private lateinit var send: Button
+
+    // Palette
+    private val bgColor = Color.rgb(242, 246, 244)
+    private val surfaceColor = Color.WHITE
+    private val borderColor = Color.rgb(212, 224, 219)
+    private val ink = Color.rgb(22, 43, 43)
+    private val muted = Color.rgb(92, 114, 110)
+    private val teal = Color.rgb(0, 106, 95)
+    private val tealSoft = Color.rgb(220, 238, 234)
+    private val warn = Color.rgb(181, 71, 8)
+    private val codeBg = Color.rgb(246, 248, 247)
+
+    // Navigation & chrome
+    private var currentPage = Page.HOME
+    private lateinit var backBtn: View
+    private lateinit var topTitle: TextView
+    private lateinit var topSubtitle: TextView
+    private lateinit var menuBtn: View
+    private lateinit var drawerOverlay: FrameLayout
+    private lateinit var drawerPanel: LinearLayout
+    private val drawerItems = mutableMapOf<Page, TextView>()
+    private val pageContainers = mutableMapOf<Page, ScrollView>()
+    private var drawerOpen = false
+
+    // Shared synced UI widgets
+    private val sendButtons = mutableListOf<Button>()
+    private val progressBars = mutableListOf<ProgressBar>()
+    private val statusLabels = mutableListOf<TextView>()
+    private var currentProgress = 0
+    private var currentStatus = "選擇相片或輸入文字，準備就緒後用 NFC 傳送。"
+
+    // Home widgets
+    private lateinit var homePreviewThumb: ImageView
+    private lateinit var homeSummaryTitle: TextView
+    private lateinit var homeSummaryDetail: TextView
+    private lateinit var homeSummaryCard: LinearLayout
+
+    // Text page widgets
+    private lateinit var textPreview: ImageView
+    private lateinit var textPlaceholder: TextView
+    private lateinit var textInput: EditText
+    private lateinit var clearTextBtn: Button
+    private lateinit var textOverlayHint: TextView
+    private lateinit var textSizeBar: SeekBar
+    private lateinit var textSizeLabel: TextView
+    private val posButtons = mutableListOf<Button>()
+    private val styleButtons = mutableListOf<Button>()
+
+    // Image page widgets
+    private lateinit var imagePreview: ImageView
+    private lateinit var imagePlaceholder: TextView
+    private lateinit var chooseBtn: Button
+    private lateinit var removeImageBtn: Button
     private lateinit var fitBtn: Button
     private lateinit var fillBtn: Button
     private lateinit var centerBtn: Button
     private lateinit var zoomBar: SeekBar
     private lateinit var zoomLabel: TextView
-    private lateinit var textInput: EditText
-    private lateinit var textSizeBar: SeekBar
-    private lateinit var textSizeLabel: TextView
-    private lateinit var posTopBtn: Button
-    private lateinit var posMidBtn: Button
-    private lateinit var posBotBtn: Button
-    private lateinit var textStyleBtn: Button
+    private lateinit var imageTextHint: TextView
+
+    // Debug page widgets
+    private lateinit var powerTestBtn: Button
+    private lateinit var eepromBtn: Button
+    private lateinit var powerPlotContainer: FrameLayout
+    private lateinit var logTextView: TextView
+    private lateinit var logScrollView: ScrollView
+    private val logLines = ArrayDeque<String>()
+    private val maxLogLines = 250
+
+    // App state
     private var image: ByteArray? = null
     private var originalPhoto: Bitmap? = null
+    private var latestPreviewBitmap: Bitmap? = null
     private var overlayText = ""
     private var textSizePx = 20f
     private var textPosition = 2 // 0 = top, 1 = center, 2 = bottom
     private var textStyle = 0    // 0 = 黑字白邊, 1 = 白字黑邊, 2 = 白底黑字
-    private var zoom = 1f       // 1f = base cover/fill scale (or fit scale)
-    private var panX = 0f       // offset in target 264x176 px
+    private var zoom = 1f
+    private var panX = 0f
     private var panY = 0f
     private var lastTouchX = 0f
     private var lastTouchY = 0f
@@ -56,51 +123,601 @@ class MainActivity : Activity() {
     @Volatile private var session = 0
     @Volatile private var connected: NfcA? = null
     private var armed = false
-    private val ink = Color.rgb(22, 43, 43)
-    private val teal = Color.rgb(0, 106, 95)
+
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
+    private fun dpf(n: Float) = n * resources.displayMetrics.density
+
+    private fun roundedBg(fill: Int, stroke: Int? = null, radiusDp: Int = 14) =
+        GradientDrawable().apply {
+            setColor(fill)
+            cornerRadius = dpf(radiusDp.toFloat())
+            if (stroke != null) setStroke(dp(1), stroke)
+        }
+
+    private fun makeCard(parent: LinearLayout, marginBottomDp: Int = 14, padDp: Int = 16) =
+        LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(surfaceColor, borderColor, 16)
+            setPadding(dp(padDp), dp(padDp), dp(padDp), dp(padDp))
+            elevation = dpf(1f)
+            parent.addView(this, LinearLayout.LayoutParams(-1, -2).apply {
+                bottomMargin = dp(marginBottomDp)
+            })
+        }
+
+    private fun sectionTitle(parent: LinearLayout, text: String, marginBottomDp: Int = 10) =
+        TextView(this).apply {
+            this.text = text
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ink)
+            parent.addView(this, LinearLayout.LayoutParams(-1, -2).apply {
+                bottomMargin = dp(marginBottomDp)
+            })
+        }
+
+    private fun helperText(parent: LinearLayout, text: String, marginBottomDp: Int = 0) =
+        TextView(this).apply {
+            this.text = text
+            textSize = 13f
+            setTextColor(muted)
+            parent.addView(this, LinearLayout.LayoutParams(-1, -2).apply {
+                bottomMargin = dp(marginBottomDp)
+            })
+        }
+
+    private fun primaryButton(parent: LinearLayout, label: String, color: Int, marginBottomDp: Int = 0) =
+        Button(this).apply {
+            text = label
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            background = roundedBg(color, null, 12)
+            stateListAnimator = null
+            parent.addView(this, LinearLayout.LayoutParams(-1, dp(48)).apply {
+                bottomMargin = dp(marginBottomDp)
+            })
+        }
+
+    private fun outlinedButton(label: String, textColor: Int = ink) =
+        Button(this).apply {
+            text = label
+            isAllCaps = false
+            setTextColor(textColor)
+            textSize = 13f
+            minHeight = dp(40)
+            setPadding(dp(10), 0, dp(10), 0)
+            background = roundedBg(surfaceColor, borderColor, 10)
+            stateListAnimator = null
+        }
+
+    private fun addTransferCard(parent: LinearLayout) {
+        val card = makeCard(parent, marginBottomDp = 12, padDp = 14)
+        val send = primaryButton(card, "用 NFC 傳送", teal, marginBottomDp = 10)
+        send.setOnClickListener { if (armed) cancel() else startTransfer() }
+        sendButtons.add(send)
+
+        val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = Panel.COUNT
+            progress = currentProgress
+            progressTintList = ColorStateList.valueOf(teal)
+            progressBackgroundTintList = ColorStateList.valueOf(Color.rgb(225, 233, 230))
+        }
+        card.addView(bar, LinearLayout.LayoutParams(-1, dp(14)).apply {
+            bottomMargin = dp(8)
+        })
+        progressBars.add(bar)
+
+        val statusView = TextView(this).apply {
+            text = currentStatus
+            textSize = 13f
+            setTextColor(muted)
+        }
+        card.addView(statusView, LinearLayout.LayoutParams(-1, -2))
+        statusLabels.add(statusView)
+    }
+
+    private fun buildPreviewFrame(parent: LinearLayout, placeholderText: String): Pair<ImageView, TextView> {
+        val frame = FrameLayout(this).apply {
+            background = roundedBg(Color.WHITE, borderColor, 12)
+            clipToOutline = true
+            setPadding(dp(1), dp(1), dp(1), dp(1))
+            parent.addView(this, LinearLayout.LayoutParams(-1, -2))
+        }
+        val placeholder = TextView(this).apply {
+            text = placeholderText
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(muted)
+            frame.addView(this, FrameLayout.LayoutParams(-1, -1))
+        }
+        val preview = ImageView(this).apply {
+            adjustViewBounds = true
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setImageBitmap(latestPreviewBitmap ?: blankBitmap())
+            frame.addView(this, FrameLayout.LayoutParams(-1, -2))
+        }
+        return preview to placeholder
+    }
+
+    private fun blankBitmap() =
+        Bitmap.createBitmap(Panel.WIDTH, Panel.HEIGHT, Bitmap.Config.ARGB_8888)
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        val page = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(32), dp(24), dp(32))
+
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(bgColor)
         }
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.rgb(244, 247, 244))
-            addView(page)
-        }
-        scroll.setOnApplyWindowInsetsListener { view, insets ->
+        root.setOnApplyWindowInsetsListener { view, insets ->
             view.setPadding(0, insets.systemWindowInsetTop, 0, insets.systemWindowInsetBottom)
             insets
         }
-        setContentView(scroll)
-        fun label(title: String, size: Float) = TextView(this).apply {
-            text = title
-            textSize = size
-            setTextColor(ink)
-            page.addView(this)
+
+        val shell = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
         }
-        label("Ink Relay", 34f).setTypeface(Typeface.DEFAULT, Typeface.BOLD)
-        label("DV4310-EI   /   264 × 176", 15f).setTextColor(teal)
-        val panel = FrameLayout(this).apply {
-            setBackgroundColor(Color.WHITE)
-            page.addView(this, LinearLayout.LayoutParams(-1, -2).apply {
-                setMargins(0, dp(24), 0, dp(20))
+        root.addView(shell, FrameLayout.LayoutParams(-1, -1))
+
+        // Top Bar
+        shell.addView(buildTopBar(), LinearLayout.LayoutParams(-1, dp(64)))
+        shell.addView(View(this).apply { setBackgroundColor(borderColor) },
+            LinearLayout.LayoutParams(-1, dp(1)))
+
+        // Page Host
+        val contentHost = FrameLayout(this)
+        shell.addView(contentHost, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        buildHomePage(contentHost)
+        buildTextPage(contentHost)
+        buildImagePage(contentHost)
+        buildDebugPage(contentHost)
+
+        // Slide-out Navigation Drawer Overlay
+        buildDrawer(root)
+
+        setContentView(root)
+        showPage(Page.HOME)
+        refreshTextOptionButtons()
+        updatePreviewsPlaceholder()
+        controls(false)
+    }
+
+    private fun buildTopBar(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(surfaceColor)
+            setPadding(dp(12), dp(8), dp(10), dp(8))
+        }
+
+        backBtn = object : View(this) {
+            private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = ink
+                strokeWidth = dpf(2.2f)
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+                style = Paint.Style.STROKE
+            }
+            override fun onDraw(canvas: Canvas) {
+                val cx = width / 2f
+                val cy = height / 2f
+                val s = dpf(7f)
+                canvas.drawLine(cx + s, cy, cx - s, cy, p)
+                canvas.drawLine(cx - s, cy, cx - s + dpf(6f), cy - dpf(6f), p)
+                canvas.drawLine(cx - s, cy, cx - s + dpf(6f), cy + dpf(6f), p)
+            }
+        }.apply {
+            contentDescription = "返回首頁"
+            background = roundedBg(Color.TRANSPARENT, null, 22)
+            setOnClickListener {
+                if (armed) cancel() else showPage(Page.HOME)
+            }
+        }
+        bar.addView(backBtn, LinearLayout.LayoutParams(dp(42), dp(42)).apply {
+            marginEnd = dp(4)
+        })
+
+        val titleStack = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), 0, dp(8), 0)
+        }
+        topTitle = TextView(this).apply {
+            text = Page.HOME.title
+            textSize = 21f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ink)
+        }
+        topSubtitle = TextView(this).apply {
+            text = Page.HOME.subtitle
+            textSize = 12f
+            setTextColor(teal)
+        }
+        titleStack.addView(topTitle)
+        titleStack.addView(topSubtitle)
+        bar.addView(titleStack, LinearLayout.LayoutParams(0, -2, 1f))
+
+        menuBtn = object : View(this) {
+            private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = ink
+                strokeWidth = dpf(2.4f)
+                strokeCap = Paint.Cap.ROUND
+            }
+            override fun onDraw(canvas: Canvas) {
+                val left = width * 0.25f
+                val right = width * 0.75f
+                val cy = height / 2f
+                val gap = dpf(6.5f)
+                canvas.drawLine(left, cy - gap, right, cy - gap, p)
+                canvas.drawLine(left, cy, right, cy, p)
+                canvas.drawLine(left, cy + gap, right, cy + gap, p)
+            }
+        }.apply {
+            contentDescription = "開啟選單"
+            setOnClickListener { toggleDrawer(true) }
+        }
+        bar.addView(menuBtn, LinearLayout.LayoutParams(dp(44), dp(44)))
+
+        return bar
+    }
+
+    private fun buildDrawer(root: FrameLayout) {
+        drawerOverlay = FrameLayout(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(Color.argb(95, 16, 28, 28))
+            setOnClickListener { toggleDrawer(false) }
+        }
+        drawerPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(surfaceColor)
+            setPadding(dp(18), dp(24), dp(18), dp(24))
+            elevation = dpf(8f)
+            isClickable = true
+        }
+        val header = TextView(this).apply {
+            text = "Ink Relay"
+            textSize = 22f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ink)
+        }
+        drawerPanel.addView(header)
+        val sub = TextView(this).apply {
+            text = "DV4310-EI · 264 × 176"
+            textSize = 12f
+            setTextColor(teal)
+        }
+        drawerPanel.addView(sub, LinearLayout.LayoutParams(-1, -2).apply {
+            bottomMargin = dp(20)
+        })
+        drawerPanel.addView(View(this).apply { setBackgroundColor(borderColor) },
+            LinearLayout.LayoutParams(-1, dp(1)).apply { bottomMargin = dp(12) })
+
+        val navEntries = listOf(
+            Page.HOME to "首頁",
+            Page.TEXT to "文字輸入",
+            Page.IMAGE to "圖片輸入",
+            Page.DEBUG to "除錯與紀錄",
+        )
+        navEntries.forEach { (page, label) ->
+            val item = TextView(this).apply {
+                text = label
+                textSize = 16f
+                setTextColor(ink)
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(12), dp(14), dp(12))
+                setOnClickListener {
+                    toggleDrawer(false)
+                    if (!armed || page == currentPage) {
+                        showPage(page)
+                    } else {
+                        Toast.makeText(this@MainActivity, "NFC 操作進行中，請先取消或等待完成。", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            drawerPanel.addView(item, LinearLayout.LayoutParams(-1, dp(48)).apply {
+                bottomMargin = dp(6)
+            })
+            drawerItems[page] = item
+        }
+
+        drawerPanel.addView(View(this), LinearLayout.LayoutParams(-1, 0, 1f))
+        drawerPanel.addView(TextView(this).apply {
+            text = "v0.1 · NFC e-Paper Controller"
+            textSize = 11f
+            setTextColor(muted)
+        })
+
+        drawerOverlay.addView(drawerPanel, FrameLayout.LayoutParams(dp(256), -1, Gravity.END))
+        root.addView(drawerOverlay, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    private fun toggleDrawer(open: Boolean) {
+        if (drawerOpen == open) return
+        drawerOpen = open
+        val panelWidth = dp(256).toFloat()
+        if (open) {
+            drawerOverlay.visibility = View.VISIBLE
+            drawerOverlay.alpha = 0f
+            drawerPanel.translationX = panelWidth
+            drawerOverlay.animate().alpha(1f).setDuration(160).start()
+            drawerPanel.animate().translationX(0f).setDuration(180).start()
+        } else {
+            drawerOverlay.animate().alpha(0f).setDuration(140).start()
+            drawerPanel.animate().translationX(panelWidth).setDuration(160)
+                .withEndAction {
+                    if (!drawerOpen) drawerOverlay.visibility = View.GONE
+                }.start()
+        }
+    }
+
+    private fun makePageScroll(host: FrameLayout, page: Page): LinearLayout {
+        val inner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(20), dp(18), dp(28))
+        }
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            addView(inner)
+        }
+        pageContainers[page] = scroll
+        host.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+        return inner
+    }
+
+    private fun buildHomePage(host: FrameLayout) {
+        val page = makePageScroll(host, Page.HOME)
+
+        fun menuCard(
+            badge: String,
+            badgeBg: Int,
+            badgeColor: Int,
+            title: String,
+            desc: String,
+            target: Page
+        ) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = roundedBg(surfaceColor, borderColor, 18)
+                setPadding(dp(16), dp(18), dp(16), dp(18))
+                elevation = dpf(1.5f)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { showPage(target) }
+            }
+            val icon = TextView(this).apply {
+                text = badge
+                textSize = 18f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(badgeColor)
+                gravity = Gravity.CENTER
+                background = roundedBg(badgeBg, null, 14)
+            }
+            row.addView(icon, LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+                marginEnd = dp(14)
+            })
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            textCol.addView(TextView(this).apply {
+                text = title
+                textSize = 18f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(ink)
+            })
+            textCol.addView(TextView(this).apply {
+                text = desc
+                textSize = 13f
+                setTextColor(muted)
+            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
+            row.addView(textCol, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(TextView(this).apply {
+                text = "›"
+                textSize = 24f
+                setTextColor(muted)
+                setPadding(dp(8), 0, dp(2), 0)
+            })
+            page.addView(row, LinearLayout.LayoutParams(-1, -2).apply {
+                bottomMargin = dp(14)
             })
         }
-        TextView(this).apply {
-            text = "選擇相片以預覽黑白畫面"
-            gravity = Gravity.CENTER
+
+        menuCard(
+            badge = "T",
+            badgeBg = tealSoft,
+            badgeColor = teal,
+            title = "文字輸入",
+            desc = "輸入文字、調整位置字級並傳送至電子紙",
+            target = Page.TEXT
+        )
+        menuCard(
+            badge = "圖",
+            badgeBg = Color.rgb(227, 236, 245),
+            badgeColor = Color.rgb(29, 78, 120),
+            title = "圖片輸入",
+            desc = "選取相片、拖曳縮放裁切與黑白抖動預覽",
+            target = Page.IMAGE
+        )
+        menuCard(
+            badge = ">_",
+            badgeBg = Color.rgb(245, 235, 224),
+            badgeColor = warn,
+            title = "除錯與紀錄",
+            desc = "上電門檻測試、電源狀態圖表、EEPROM 與 Log",
+            target = Page.DEBUG
+        )
+
+        // Subtle live status summary card
+        homeSummaryCard = makeCard(page, marginBottomDp = 0, padDp = 14)
+        val summaryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        homePreviewThumb = ImageView(this).apply {
+            background = roundedBg(bgColor, borderColor, 8)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setImageBitmap(blankBitmap())
+        }
+        summaryRow.addView(homePreviewThumb, LinearLayout.LayoutParams(dp(72), dp(48)).apply {
+            marginEnd = dp(12)
+        })
+        val infoCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        homeSummaryTitle = TextView(this).apply {
+            text = "尚未準備好畫面"
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
             setTextColor(ink)
-            panel.addView(this, -1, -1)
         }
-        preview = ImageView(this).apply {
-            contentDescription = "電子紙預覽"
-            adjustViewBounds = true
-            setImageBitmap(Bitmap.createBitmap(264, 176, Bitmap.Config.ARGB_8888))
-            panel.addView(this, -1, -2)
+        homeSummaryDetail = TextView(this).apply {
+            text = "請選擇「文字輸入」或「圖片輸入」開始製作。"
+            textSize = 12f
+            setTextColor(muted)
         }
+        infoCol.addView(homeSummaryTitle)
+        infoCol.addView(homeSummaryDetail, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2) })
+        summaryRow.addView(infoCol, LinearLayout.LayoutParams(0, -2, 1f))
+        homeSummaryCard.addView(summaryRow)
+    }
+
+    private fun buildTextPage(host: FrameLayout) {
+        val page = makePageScroll(host, Page.TEXT)
+
+        // Preview card
+        val previewCard = makeCard(page)
+        sectionTitle(previewCard, "電子紙預覽", 8)
+        val (p, ph) = buildPreviewFrame(previewCard, "輸入文字以預覽黑白畫面")
+        textPreview = p
+        textPlaceholder = ph
+
+        // Text input card
+        val inputCard = makeCard(page)
+        sectionTitle(inputCard, "文字內容", 8)
+        textInput = EditText(this).apply {
+            hint = "輸入要顯示的文字（可換行）"
+            textSize = 15f
+            setTextColor(ink)
+            setHintTextColor(muted)
+            minLines = 2
+            maxLines = 4
+            gravity = Gravity.TOP or Gravity.START
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedBg(codeBg, borderColor, 10)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    if (armed) return
+                    overlayText = s?.toString() ?: ""
+                    updateHints()
+                    scheduleRender()
+                }
+            })
+        }
+        inputCard.addView(textInput, LinearLayout.LayoutParams(-1, -2).apply {
+            bottomMargin = dp(10)
+        })
+        val inputFooter = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        textOverlayHint = TextView(this).apply {
+            text = "僅顯示純文字畫面"
+            textSize = 12f
+            setTextColor(muted)
+        }
+        inputFooter.addView(textOverlayHint, LinearLayout.LayoutParams(0, -2, 1f))
+        clearTextBtn = outlinedButton("清除文字", warn).apply {
+            setOnClickListener {
+                if (armed) return@setOnClickListener
+                textInput.setText("")
+            }
+        }
+        inputFooter.addView(clearTextBtn, LinearLayout.LayoutParams(-2, dp(36)))
+        inputCard.addView(inputFooter)
+
+        // Typography / layout card
+        val styleCard = makeCard(page)
+        sectionTitle(styleCard, "排版設定", 8)
+
+        helperText(styleCard, "垂直位置", 6)
+        val posRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("上", "中", "下").forEachIndexed { idx, label ->
+            val btn = outlinedButton(label).apply {
+                setOnClickListener {
+                    textPosition = idx
+                    refreshTextOptionButtons()
+                    scheduleRender()
+                }
+            }
+            posButtons.add(btn)
+            posRow.addView(btn, LinearLayout.LayoutParams(0, dp(38), 1f).apply {
+                if (idx < 2) marginEnd = dp(8)
+            })
+        }
+        styleCard.addView(posRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+
+        helperText(styleCard, "文字樣式", 6)
+        val styleRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("黑字白邊", "白字黑邊", "白底黑字").forEachIndexed { idx, label ->
+            val btn = outlinedButton(label).apply {
+                setOnClickListener {
+                    textStyle = idx
+                    refreshTextOptionButtons()
+                    scheduleRender()
+                }
+            }
+            styleButtons.add(btn)
+            styleRow.addView(btn, LinearLayout.LayoutParams(0, dp(38), 1f).apply {
+                if (idx < 2) marginEnd = dp(8)
+            })
+        }
+        styleCard.addView(styleRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
+
+        val sizeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        textSizeLabel = TextView(this).apply {
+            text = "字級 ${textSizePx.toInt()}px"
+            textSize = 13f
+            setTextColor(ink)
+        }
+        sizeRow.addView(textSizeLabel, LinearLayout.LayoutParams(dp(78), -2))
+        textSizeBar = SeekBar(this).apply {
+            max = 38 // 10..48
+            progress = (textSizePx - 10f).toInt()
+            progressTintList = ColorStateList.valueOf(teal)
+            thumbTintList = ColorStateList.valueOf(teal)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(seekBar: SeekBar?, value: Int, fromUser: Boolean) {
+                    if (!fromUser || armed) return
+                    textSizePx = (10 + value).toFloat()
+                    textSizeLabel.text = "字級 ${textSizePx.toInt()}px"
+                    scheduleRender()
+                }
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+            })
+        }
+        sizeRow.addView(textSizeBar, LinearLayout.LayoutParams(0, -2, 1f))
+        styleCard.addView(sizeRow)
+
+        addTransferCard(page)
+    }
+
+    private fun buildImagePage(host: FrameLayout) {
+        val page = makePageScroll(host, Page.IMAGE)
+
+        // Preview card
+        val previewCard = makeCard(page)
+        sectionTitle(previewCard, "電子紙預覽（可拖曳與雙指縮放）", 8)
+        val (p, ph) = buildPreviewFrame(previewCard, "選擇相片以預覽黑白畫面")
+        imagePreview = p
+        imagePlaceholder = ph
+
         val scaleDetector = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
                 isScaling = true
@@ -111,7 +728,6 @@ class MainActivity : Activity() {
                 val nextZoom = (zoom * detector.scaleFactor).coerceIn(minZoom, maxZoom)
                 val factor = nextZoom / zoom
                 zoom = nextZoom
-                // Keep zoom anchored around center of preview
                 panX *= factor
                 panY *= factor
                 syncZoomUi()
@@ -123,7 +739,7 @@ class MainActivity : Activity() {
                 isScaling = false
             }
         })
-        preview.setOnTouchListener { view, event ->
+        imagePreview.setOnTouchListener { view, event ->
             if (armed || originalPhoto == null) return@setOnTouchListener false
             scaleDetector.onTouchEvent(event)
             when (event.actionMasked) {
@@ -155,50 +771,77 @@ class MainActivity : Activity() {
             }
             true
         }
-        val modeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            page.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
-        }
-        fun smallButton(title: String, marginEnd: Int) = Button(this).apply {
-            text = title
-            setTextColor(ink)
-            textSize = 13f
-            minHeight = dp(40)
-            background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(Color.WHITE)
-                setStroke(dp(1), Color.rgb(200, 212, 208))
-                cornerRadius = dp(10).toFloat()
+
+        // Image source & framing card
+        val editCard = makeCard(page)
+        sectionTitle(editCard, "相片與構圖", 10)
+
+        val pickRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        chooseBtn = Button(this).apply {
+            text = "從相簿選圖"
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            background = roundedBg(ink, null, 12)
+            stateListAnimator = null
+            setOnClickListener {
+                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    type = "image/*"
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                }, 1)
             }
-            modeRow.addView(this, LinearLayout.LayoutParams(0, dp(40), 1f).apply {
-                this.marginEnd = dp(marginEnd)
-            })
         }
-        fitBtn = smallButton("完整適應", 8)
-        fillBtn = smallButton("填滿裁切", 8)
-        centerBtn = smallButton("置中", 0)
-        fitBtn.setOnClickListener { applyFitMode() }
-        fillBtn.setOnClickListener { applyFillMode() }
-        centerBtn.setOnClickListener {
-            panX = 0f
-            panY = 0f
-            scheduleRender()
+        pickRow.addView(chooseBtn, LinearLayout.LayoutParams(0, dp(46), 1f).apply {
+            marginEnd = dp(8)
+        })
+        removeImageBtn = outlinedButton("移除圖片", warn).apply {
+            setOnClickListener {
+                if (armed) return@setOnClickListener
+                originalPhoto = null
+                zoom = 1f
+                panX = 0f
+                panY = 0f
+                syncZoomUi()
+                updateHints()
+                scheduleRender()
+                controls(false)
+                setStatus("已移除圖片。")
+            }
         }
+        pickRow.addView(removeImageBtn, LinearLayout.LayoutParams(-2, dp(46)))
+        editCard.addView(pickRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+
+        val modeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        fitBtn = outlinedButton("完整適應").apply { setOnClickListener { applyFitMode() } }
+        fillBtn = outlinedButton("填滿裁切").apply { setOnClickListener { applyFillMode() } }
+        centerBtn = outlinedButton("置中").apply {
+            setOnClickListener {
+                panX = 0f
+                panY = 0f
+                scheduleRender()
+            }
+        }
+        modeRow.addView(fitBtn, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(8) })
+        modeRow.addView(fillBtn, LinearLayout.LayoutParams(0, dp(40), 1f).apply { marginEnd = dp(8) })
+        modeRow.addView(centerBtn, LinearLayout.LayoutParams(0, dp(40), 1f))
+        editCard.addView(modeRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+
         val zoomRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            page.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
         }
         zoomLabel = TextView(this).apply {
             text = "縮放 100%"
             textSize = 13f
             setTextColor(ink)
-            zoomRow.addView(this, LinearLayout.LayoutParams(dp(78), -2))
         }
+        zoomRow.addView(zoomLabel, LinearLayout.LayoutParams(dp(78), -2))
         zoomBar = SeekBar(this).apply {
             max = ((maxZoom - minZoom) * 100).toInt()
             progress = ((1f - minZoom) * 100).toInt()
-            progressTintList = android.content.res.ColorStateList.valueOf(teal)
-            thumbTintList = android.content.res.ColorStateList.valueOf(teal)
+            progressTintList = ColorStateList.valueOf(teal)
+            thumbTintList = ColorStateList.valueOf(teal)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, value: Int, fromUser: Boolean) {
                     if (!fromUser || originalPhoto == null || armed) return
@@ -213,136 +856,35 @@ class MainActivity : Activity() {
                 override fun onStartTrackingTouch(seekBar: SeekBar?) {}
                 override fun onStopTrackingTouch(seekBar: SeekBar?) {}
             })
-            zoomRow.addView(this, LinearLayout.LayoutParams(0, -2, 1f))
         }
-        textInput = EditText(this).apply {
-            hint = "加上文字（選填，可換行）"
-            textSize = 14f
-            setTextColor(ink)
-            setHintTextColor(Color.rgb(120, 140, 136))
-            minLines = 1
-            maxLines = 3
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(Color.WHITE)
-                setStroke(dp(1), Color.rgb(200, 212, 208))
-                cornerRadius = dp(10).toFloat()
-            }
-            addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-                override fun afterTextChanged(s: Editable?) {
-                    if (armed) return
-                    overlayText = s?.toString() ?: ""
-                    scheduleRender()
-                }
-            })
-            page.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        zoomRow.addView(zoomBar, LinearLayout.LayoutParams(0, -2, 1f))
+        editCard.addView(zoomRow)
+
+        imageTextHint = TextView(this).apply {
+            textSize = 12f
+            setTextColor(teal)
+            visibility = View.GONE
+            setOnClickListener { showPage(Page.TEXT) }
         }
-        val textOptRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            page.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
-        }
-        fun textOptButton(title: String, weight: Float, marginEnd: Int) = Button(this).apply {
-            text = title
-            setTextColor(ink)
-            textSize = 13f
-            minHeight = dp(38)
-            setPadding(0, 0, 0, 0)
-            background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(Color.WHITE)
-                setStroke(dp(1), Color.rgb(200, 212, 208))
-                cornerRadius = dp(10).toFloat()
-            }
-            textOptRow.addView(this, LinearLayout.LayoutParams(0, dp(38), weight).apply {
-                this.marginEnd = dp(marginEnd)
-            })
-        }
-        posTopBtn = textOptButton("上", 1f, 6)
-        posMidBtn = textOptButton("中", 1f, 6)
-        posBotBtn = textOptButton("下", 1f, 8)
-        textStyleBtn = textOptButton("黑字白邊", 1.8f, 0)
-        fun refreshTextButtons() {
-            val activeBg = Color.rgb(218, 236, 232)
-            listOf(posTopBtn, posMidBtn, posBotBtn).forEachIndexed { idx, btn ->
-                btn.background = android.graphics.drawable.GradientDrawable().apply {
-                    setColor(if (idx == textPosition) activeBg else Color.WHITE)
-                    setStroke(dp(1), if (idx == textPosition) teal else Color.rgb(200, 212, 208))
-                    cornerRadius = dp(10).toFloat()
-                }
-            }
-            textStyleBtn.text = when (textStyle) {
-                0 -> "黑字白邊"
-                1 -> "白字黑邊"
-                else -> "白底黑字"
-            }
-        }
-        posTopBtn.setOnClickListener { textPosition = 0; refreshTextButtons(); scheduleRender() }
-        posMidBtn.setOnClickListener { textPosition = 1; refreshTextButtons(); scheduleRender() }
-        posBotBtn.setOnClickListener { textPosition = 2; refreshTextButtons(); scheduleRender() }
-        textStyleBtn.setOnClickListener {
-            textStyle = (textStyle + 1) % 3
-            refreshTextButtons()
-            scheduleRender()
-        }
-        refreshTextButtons()
-        val textSizeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            page.addView(this, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
-        }
-        textSizeLabel = TextView(this).apply {
-            text = "字級 ${textSizePx.toInt()}px"
-            textSize = 13f
-            setTextColor(ink)
-            textSizeRow.addView(this, LinearLayout.LayoutParams(dp(78), -2))
-        }
-        textSizeBar = SeekBar(this).apply {
-            max = 38 // 10..48
-            progress = (textSizePx - 10f).toInt()
-            progressTintList = android.content.res.ColorStateList.valueOf(teal)
-            thumbTintList = android.content.res.ColorStateList.valueOf(teal)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, value: Int, fromUser: Boolean) {
-                    if (!fromUser || armed) return
-                    textSizePx = (10 + value).toFloat()
-                    textSizeLabel.text = "字級 ${textSizePx.toInt()}px"
-                    scheduleRender()
-                }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-            })
-            textSizeRow.addView(this, LinearLayout.LayoutParams(0, -2, 1f))
-        }
-        fun button(title: String, color: Int) = Button(this).apply {
-            text = title
-            setTextColor(Color.WHITE)
-            textSize = 17f
-            background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(color)
-                cornerRadius = dp(12).toFloat()
-            }
-            page.addView(this, LinearLayout.LayoutParams(-1, dp(54)).apply { bottomMargin = dp(12) })
-        }
-        choose = button("從相簿選圖", ink)
-        choose.setOnClickListener {
-            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                type = "image/*"
-                addCategory(Intent.CATEGORY_OPENABLE)
-            }, 1)
-        }
-        send = button("用 NFC 傳送", teal)
-        send.setOnClickListener { if (armed) cancel() else startTransfer() }
-        progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = Panel.COUNT
-            progressTintList = android.content.res.ColorStateList.valueOf(teal)
-            page.addView(this, -1, dp(20))
-        }
-        status = label("選擇相片後，可拖曳或雙指縮放調整構圖。", 16f)
-        button("測試 NFC 上電門檻", ink).setOnClickListener {
+        editCard.addView(imageTextHint, LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = dp(8)
+        })
+
+        addTransferCard(page)
+    }
+
+    private fun buildDebugPage(host: FrameLayout) {
+        val page = makePageScroll(host, Page.DEBUG)
+
+        // Power threshold test card
+        val powerCard = makeCard(page)
+        sectionTitle(powerCard, "NFC 上電門檻測試", 4)
+        helperText(powerCard, "選擇 SIC4310 PW_LV 門檻並執行一次測試傳送。", 10)
+        powerTestBtn = primaryButton(powerCard, "測試 NFC 上電門檻", ink, marginBottomDp = 0)
+        powerTestBtn.setOnClickListener {
             if (armed) return@setOnClickListener
             if (image == null) {
-                status.text = "請先選擇測試圖片。"
+                setStatus("請先到「文字輸入」或「圖片輸入」準備測試畫面。")
                 return@setOnClickListener
             }
             val levels = Panel.POWER_THRESHOLDS_UA.map { "$it µA" }.toTypedArray()
@@ -352,62 +894,249 @@ class MainActivity : Activity() {
                 .setNegativeButton("取消", null)
                 .show()
         }
-        button("查看上次 NFC 電源狀態", ink).setOnClickListener {
-            val trace = getPreferences(MODE_PRIVATE).getString("power_status_trace", "").orEmpty()
-            val samples = trace.lineSequence().mapNotNull { line ->
-                val time = line.substringBefore(',').toLongOrNull()
-                val flags = line.substringAfter(',', "").toIntOrNull()
-                if (time == null || flags == null) null else PowerStatusSample(time, flags)
-            }.toList()
-            val dialog = AlertDialog.Builder(this)
-                .setTitle("NFC 電源狀態")
-                .setPositiveButton("關閉", null)
-            if (samples.isEmpty()) {
-                dialog.setMessage("傳送圖片後，這裡會顯示讀到的電源狀態。")
-            } else {
-                dialog.setMessage("每個點代表一次讀取。1 = 就緒，0 = 未就緒。時間從開始傳送計算。")
-                dialog.setView(PowerStatusPlot(this, samples))
-            }
-            dialog.show()
+
+        // Power status inline chart card
+        val chartCard = makeCard(page)
+        val chartHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
-        button("讀取板上 EEPROM", ink).setOnClickListener {
+        chartHeader.addView(TextView(this).apply {
+            text = "NFC 電源狀態圖表"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ink)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        val refreshPlotBtn = outlinedButton("重新整理").apply {
+            setOnClickListener { refreshPowerPlot() }
+        }
+        chartHeader.addView(refreshPlotBtn, LinearLayout.LayoutParams(-2, dp(34)))
+        chartCard.addView(chartHeader, LinearLayout.LayoutParams(-1, -2).apply {
+            bottomMargin = dp(6)
+        })
+        helperText(chartCard, "SCAP / XVDD / UART：每個點代表一次讀取（1 = 就緒，0 = 未就緒）。", 8)
+        powerPlotContainer = FrameLayout(this)
+        chartCard.addView(powerPlotContainer, LinearLayout.LayoutParams(-1, -2))
+
+        // EEPROM card
+        val eepromCard = makeCard(page)
+        sectionTitle(eepromCard, "板上 EEPROM", 4)
+        helperText(eepromCard, "讀取頁面 00–33（hex）；若未格式化可將電源紀錄寫入第 33 頁。", 10)
+        eepromBtn = primaryButton(eepromCard, "讀取板上 EEPROM", ink)
+        eepromBtn.setOnClickListener {
             if (!armed) scanEeprom()
         }
-        controls(false)
+
+        // Live Log card
+        val logCard = makeCard(page)
+        val logHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        logHeader.addView(TextView(this).apply {
+            text = "即時傳輸紀錄 (Log)"
+            textSize = 15f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(ink)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        val copyLogBtn = outlinedButton("複製").apply {
+            setOnClickListener {
+                val content = logLines.joinToString("\n")
+                if (content.isBlank()) return@setOnClickListener
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("InkRelayNfc", content))
+                Toast.makeText(this@MainActivity, "已複製紀錄到剪貼簿", Toast.LENGTH_SHORT).show()
+            }
+        }
+        logHeader.addView(copyLogBtn, LinearLayout.LayoutParams(-2, dp(34)).apply {
+            marginEnd = dp(6)
+        })
+        val clearLogBtn = outlinedButton("清除", warn).apply {
+            setOnClickListener {
+                logLines.clear()
+                renderLogText()
+            }
+        }
+        logHeader.addView(clearLogBtn, LinearLayout.LayoutParams(-2, dp(34)))
+        logCard.addView(logHeader, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+
+        logScrollView = ScrollView(this).apply {
+            background = roundedBg(codeBg, borderColor, 10)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+        }
+        logTextView = TextView(this).apply {
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
+            setTextColor(ink)
+            setTextIsSelectable(true)
+            text = "開始 NFC 傳送後，這裡會即時顯示封包與電源紀錄。"
+        }
+        logScrollView.addView(logTextView)
+        logCard.addView(logScrollView, LinearLayout.LayoutParams(-1, dp(180)))
+
+        // Status / cancel card for debug operations
+        addTransferCard(page)
+    }
+
+    private fun showPage(page: Page) {
+        currentPage = page
+        pageContainers.forEach { (p, view) ->
+            view.visibility = if (p == page) View.VISIBLE else View.GONE
+        }
+        topTitle.text = page.title
+        topSubtitle.text = page.subtitle
+        backBtn.visibility = if (page == Page.HOME) View.GONE else View.VISIBLE
+
+        drawerItems.forEach { (p, view) ->
+            val active = p == page
+            view.setTextColor(if (active) teal else ink)
+            view.setTypeface(Typeface.DEFAULT, if (active) Typeface.BOLD else Typeface.NORMAL)
+            view.background = if (active) roundedBg(tealSoft, null, 10) else null
+        }
+
+        updateHints()
+        if (page == Page.DEBUG) {
+            refreshPowerPlot()
+            renderLogText()
+        }
+    }
+
+    private fun refreshPowerPlot() {
+        powerPlotContainer.removeAllViews()
+        val trace = getPreferences(MODE_PRIVATE).getString("power_status_trace", "").orEmpty()
+        val samples = trace.lineSequence().mapNotNull { line ->
+            val time = line.substringBefore(',').toLongOrNull()
+            val flags = line.substringAfter(',', "").toIntOrNull()
+            if (time == null || flags == null) null else PowerStatusSample(time, flags)
+        }.toList()
+        if (samples.isEmpty()) {
+            powerPlotContainer.addView(TextView(this).apply {
+                text = "傳送圖片或文字後，這裡會顯示讀到的電源狀態。"
+                textSize = 13f
+                setTextColor(muted)
+                gravity = Gravity.CENTER
+                setPadding(dp(12), dp(24), dp(12), dp(24))
+                background = roundedBg(codeBg, borderColor, 10)
+            }, FrameLayout.LayoutParams(-1, -2))
+        } else {
+            powerPlotContainer.addView(PowerStatusPlot(this, samples).apply {
+                background = roundedBg(codeBg, borderColor, 10)
+            }, FrameLayout.LayoutParams(-1, -2))
+        }
+    }
+
+    private fun appendLog(line: String) {
+        logLines.addLast(line)
+        while (logLines.size > maxLogLines) logLines.removeFirst()
+        if (currentPage == Page.DEBUG) renderLogText()
+    }
+
+    private fun renderLogText() {
+        logTextView.text = if (logLines.isEmpty()) {
+            "開始 NFC 傳送後，這裡會即時顯示封包與電源紀錄。"
+        } else {
+            logLines.joinToString("\n")
+        }
+        logScrollView.post { logScrollView.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun setStatus(message: String) {
+        currentStatus = message
+        statusLabels.forEach { it.text = message }
+    }
+
+    private fun updateProgress(count: Int) {
+        currentProgress = count
+        progressBars.forEach { it.progress = count }
+    }
+
+    private fun refreshTextOptionButtons() {
+        posButtons.forEachIndexed { idx, btn ->
+            val active = idx == textPosition
+            btn.background = roundedBg(if (active) tealSoft else surfaceColor, if (active) teal else borderColor, 10)
+            btn.setTextColor(if (active) teal else ink)
+        }
+        styleButtons.forEachIndexed { idx, btn ->
+            val active = idx == textStyle
+            btn.background = roundedBg(if (active) tealSoft else surfaceColor, if (active) teal else borderColor, 10)
+            btn.setTextColor(if (active) teal else ink)
+        }
+    }
+
+    private fun updatePreviewsPlaceholder() {
+        val hasContent = originalPhoto != null || overlayText.isNotBlank()
+        textPlaceholder.visibility = if (hasContent) View.GONE else View.VISIBLE
+        imagePlaceholder.visibility = if (hasContent) View.GONE else View.VISIBLE
+
+        val parts = mutableListOf<String>()
+        if (originalPhoto != null) parts.add("圖片：已載入")
+        if (overlayText.isNotBlank()) parts.add("文字：已輸入")
+        if (parts.isEmpty()) {
+            homeSummaryTitle.text = "尚未準備好畫面"
+            homeSummaryDetail.text = "請選擇「文字輸入」或「圖片輸入」開始製作。"
+        } else {
+            homeSummaryTitle.text = "已準備好畫面 · 264 × 176"
+            homeSummaryDetail.text = parts.joinToString("  ·  ")
+        }
+    }
+
+    private fun updateHints() {
+        val hasPhoto = originalPhoto != null
+        val hasText = overlayText.isNotBlank()
+        textOverlayHint.text = if (hasPhoto) "目前會疊加於已選取的圖片上" else "僅顯示純文字畫面"
+        if (hasText) {
+            imageTextHint.text = "已套用文字疊加，點此前往「文字輸入」調整 ›"
+            imageTextHint.visibility = View.VISIBLE
+        } else {
+            imageTextHint.visibility = View.GONE
+        }
     }
 
     private fun controls(active: Boolean) {
         armed = active
         val hasPhoto = originalPhoto != null
-        choose.isEnabled = !active
-        fitBtn.isEnabled = !active && hasPhoto
-        fillBtn.isEnabled = !active && hasPhoto
-        centerBtn.isEnabled = !active && hasPhoto
-        zoomBar.isEnabled = !active && hasPhoto
-        val editAlpha = if (!active && hasPhoto) 1f else 0.4f
+        val hasText = overlayText.isNotBlank()
+        val editEnabled = !active && hasPhoto
+        val editAlpha = if (editEnabled) 1f else 0.4f
+
+        chooseBtn.isEnabled = !active
+        chooseBtn.alpha = if (!active) 1f else 0.4f
+        removeImageBtn.isEnabled = editEnabled
+        removeImageBtn.alpha = editAlpha
+        fitBtn.isEnabled = editEnabled
+        fillBtn.isEnabled = editEnabled
+        centerBtn.isEnabled = editEnabled
+        zoomBar.isEnabled = editEnabled
         fitBtn.alpha = editAlpha
         fillBtn.alpha = editAlpha
         centerBtn.alpha = editAlpha
         zoomBar.alpha = editAlpha
         zoomLabel.alpha = editAlpha
+
         val textEnabled = !active
-        textInput.isEnabled = textEnabled
-        textSizeBar.isEnabled = textEnabled
-        posTopBtn.isEnabled = textEnabled
-        posMidBtn.isEnabled = textEnabled
-        posBotBtn.isEnabled = textEnabled
-        textStyleBtn.isEnabled = textEnabled
         val textAlpha = if (textEnabled) 1f else 0.4f
+        textInput.isEnabled = textEnabled
         textInput.alpha = textAlpha
+        clearTextBtn.isEnabled = textEnabled && hasText
+        clearTextBtn.alpha = if (clearTextBtn.isEnabled) 1f else 0.4f
+        textSizeBar.isEnabled = textEnabled
         textSizeBar.alpha = textAlpha
         textSizeLabel.alpha = textAlpha
-        posTopBtn.alpha = textAlpha
-        posMidBtn.alpha = textAlpha
-        posBotBtn.alpha = textAlpha
-        textStyleBtn.alpha = textAlpha
-        send.isEnabled = active || image != null
-        send.alpha = if (send.isEnabled) 1f else 0.4f
-        send.text = if (active) "取消 NFC 操作" else "用 NFC 傳送"
+        posButtons.forEach { it.isEnabled = textEnabled; it.alpha = textAlpha }
+        styleButtons.forEach { it.isEnabled = textEnabled; it.alpha = textAlpha }
+
+        powerTestBtn.isEnabled = !active
+        powerTestBtn.alpha = if (!active) 1f else 0.4f
+        eepromBtn.isEnabled = !active
+        eepromBtn.alpha = if (!active) 1f else 0.4f
+
+        val sendEnabled = active || image != null
+        sendButtons.forEach { btn ->
+            btn.isEnabled = sendEnabled
+            btn.alpha = if (sendEnabled) 1f else 0.4f
+            btn.text = if (active) "取消 NFC 操作" else "用 NFC 傳送"
+            btn.background = roundedBg(if (active) warn else teal, null, 12)
+        }
         window.decorView.keepScreenOn = active
     }
 
@@ -436,17 +1165,22 @@ class MainActivity : Activity() {
         scheduleRender()
     }
 
+    private fun updatePreviewBitmaps(bitmap: Bitmap) {
+        latestPreviewBitmap = bitmap
+        textPreview.setImageBitmap(bitmap)
+        imagePreview.setImageBitmap(bitmap)
+        homePreviewThumb.setImageBitmap(bitmap)
+        updatePreviewsPlaceholder()
+    }
+
     private fun scheduleRender() {
         val photo = originalPhoto
         val text = overlayText
         if (photo == null && text.isBlank()) {
             renderVersion.incrementAndGet()
             image = null
-            preview.setImageBitmap(Bitmap.createBitmap(Panel.WIDTH, Panel.HEIGHT, Bitmap.Config.ARGB_8888))
-            if (!armed) {
-                send.isEnabled = false
-                send.alpha = 0.4f
-            }
+            updatePreviewBitmaps(blankBitmap())
+            if (!armed) controls(false)
             return
         }
         val currentZoom = zoom
@@ -458,15 +1192,15 @@ class MainActivity : Activity() {
         val version = renderVersion.incrementAndGet()
         worker.execute {
             if (renderVersion.get() != version || isDestroyed) return@execute
-            val (bitmap, bytes) = render(photo, currentZoom, currentPanX, currentPanY, text, currentTextSize, currentTextPos, currentTextStyle)
+            val (bitmap, bytes) = render(
+                photo, currentZoom, currentPanX, currentPanY,
+                text, currentTextSize, currentTextPos, currentTextStyle
+            )
             runOnUiThread {
                 if (isDestroyed || renderVersion.get() != version) return@runOnUiThread
-                preview.setImageBitmap(bitmap)
                 image = bytes
-                if (!armed) {
-                    send.isEnabled = true
-                    send.alpha = 1f
-                }
+                updatePreviewBitmaps(bitmap)
+                if (!armed) controls(false)
             }
         }
     }
@@ -478,9 +1212,9 @@ class MainActivity : Activity() {
         image = null
         originalPhoto = null
         controls(false)
-        choose.isEnabled = false
-        status.text = "正在轉換圖片…"
-        progress.progress = 0
+        chooseBtn.isEnabled = false
+        setStatus("正在轉換圖片…")
+        updateProgress(0)
         worker.execute {
             val loaded = runCatching {
                 val source = ImageDecoder.createSource(contentResolver, uri)
@@ -492,17 +1226,18 @@ class MainActivity : Activity() {
             }
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
-                loaded.onSuccess { (photo, result) ->
-                    val (bitmap, bytes) = result
+                loaded.onSuccess { (photo, resultPair) ->
+                    val (bitmap, bytes) = resultPair
                     originalPhoto = photo
                     zoom = 1f
                     panX = 0f
                     panY = 0f
                     syncZoomUi()
-                    preview.setImageBitmap(bitmap)
                     image = bytes
-                    status.text = "可拖曳、雙指縮放或切換「完整適應／填滿裁切」。就緒後按傳送並貼近 NFC 線圈。"
-                }.onFailure { status.text = "圖片讀取失敗，請選另一張相片。" }
+                    updatePreviewBitmaps(bitmap)
+                    updateHints()
+                    setStatus("可拖曳、雙指縮放或切換「完整適應／填滿裁切」。就緒後按傳送並貼近 NFC 線圈。")
+                }.onFailure { setStatus("圖片讀取失敗，請選另一張相片。") }
                 controls(false)
             }
         }
@@ -578,8 +1313,11 @@ class MainActivity : Activity() {
                 val padY = 4f
                 val left = (w - maxLineWidth) / 2f - padX
                 val right = (w + maxLineWidth) / 2f + padX
-                oc.drawRect(left.coerceAtLeast(0f), (blockTop - padY).coerceAtLeast(0f),
-                    right.coerceAtMost(w.toFloat()), (blockTop + totalHeight + padY).coerceAtMost(h.toFloat()), bgPaint)
+                oc.drawRect(
+                    left.coerceAtLeast(0f), (blockTop - padY).coerceAtLeast(0f),
+                    right.coerceAtMost(w.toFloat()), (blockTop + totalHeight + padY).coerceAtMost(h.toFloat()),
+                    bgPaint
+                )
             }
             val strokePaint = if (style == 0 || style == 1) {
                 Paint(textPaint).apply {
@@ -617,7 +1355,7 @@ class MainActivity : Activity() {
     private fun scanEeprom(expectedId: ByteArray? = null, expectedMemory: ByteArray? = null) {
         val nfc = adapter
         if (nfc == null || !nfc.isEnabled) {
-            status.text = "請確認手機支援 NFC 並在設定開啟 NFC。"
+            setStatus("請確認手機支援 NFC 並在設定開啟 NFC。")
             return
         }
         val flags = getPreferences(MODE_PRIVATE).getString("power_status_trace", "").orEmpty()
@@ -625,8 +1363,10 @@ class MainActivity : Activity() {
         val token = ++session
         claimed.set(false)
         controls(true)
-        status.text = if (expectedId == null) "請將手機貼近 DV4310-EI 以讀取 EEPROM。"
+        setStatus(
+            if (expectedId == null) "請將手機貼近 DV4310-EI 以讀取 EEPROM。"
             else "請再次貼近剛才的 DV4310-EI，以寫入電源紀錄。"
+        )
         nfc.enableReaderMode(this, { tag ->
             if (session != token || !claimed.compareAndSet(false, true)) return@enableReaderMode
             worker.execute {
@@ -652,10 +1392,14 @@ class MainActivity : Activity() {
                     nfc.disableReaderMode(this)
                     controls(false)
                     val memory = result.getOrElse {
-                        status.text = it.message ?: "EEPROM 操作失敗。"
+                        val msg = it.message ?: "EEPROM 操作失敗。"
+                        appendLog("EEPROM error: $msg")
+                        setStatus(msg)
                         return@runOnUiThread
                     }
-                    status.text = if (expectedMemory == null) "已讀取 EEPROM。" else "已寫入並驗證 EEPROM 紀錄。"
+                    val okMsg = if (expectedMemory == null) "已讀取 EEPROM。" else "已寫入並驗證 EEPROM 紀錄。"
+                    appendLog("EEPROM ok: $okMsg")
+                    setStatus(okMsg)
                     val dialog = AlertDialog.Builder(this)
                         .setTitle("板上 EEPROM")
                         .setMessage(PanelEeprom.describe(memory))
@@ -673,14 +1417,14 @@ class MainActivity : Activity() {
         val bytes = image ?: return
         val nfc = adapter
         if (nfc == null || !nfc.isEnabled) {
-            status.text = "請確認手機支援 NFC 並在設定開啟 NFC。"
+            setStatus("請確認手機支援 NFC 並在設定開啟 NFC。")
             return
         }
         val token = ++session
         claimed.set(false)
         controls(true)
-        progress.progress = 0
-        status.text = "請將手機貼近 DV4310-EI 線圈，直到傳送完成。"
+        updateProgress(0)
+        setStatus("請將手機貼近 DV4310-EI 線圈，直到傳送完成。")
         nfc.enableReaderMode(this, { tag ->
             if (session != token || !claimed.compareAndSet(false, true)) return@enableReaderMode
             worker.execute {
@@ -689,7 +1433,11 @@ class MainActivity : Activity() {
                 val powerTrace = StringBuilder()
                 val log: (String) -> Unit = { message ->
                     val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
-                    android.util.Log.d("InkRelayNfc", "session=$token +${elapsed}ms $message")
+                    val formatted = "session=$token +${elapsed}ms $message"
+                    android.util.Log.d("InkRelayNfc", formatted)
+                    runOnUiThread {
+                        if (!isDestroyed) appendLog(formatted)
+                    }
                 }
                 log("transfer started")
                 val outcome = runCatching {
@@ -708,8 +1456,8 @@ class MainActivity : Activity() {
                         }.send(bytes, powerLevel) { count, message ->
                             runOnUiThread {
                                 if (token == session) {
-                                    progress.progress = count
-                                    status.text = "$message  ·  $count / ${Panel.COUNT}"
+                                    updateProgress(count)
+                                    setStatus("$message  ·  $count / ${Panel.COUNT}")
                                 }
                             }
                         }
@@ -729,8 +1477,13 @@ class MainActivity : Activity() {
                     if (session != token) return@runOnUiThread
                     nfc.disableReaderMode(this)
                     controls(false)
-                    status.text = outcome.fold({ "97 包均經 MCU 確認，請確認面板畫面。" },
-                        { "已送 ${progress.progress} 包 · ${it.message ?: it.javaClass.simpleName}。移開手機後重試。" })
+                    setStatus(
+                        outcome.fold(
+                            { "97 包均經 MCU 確認，請確認面板畫面。" },
+                            { "已送 $currentProgress 包 · ${it.message ?: it.javaClass.simpleName}。移開手機後重試。" }
+                        )
+                    )
+                    if (currentPage == Page.DEBUG) refreshPowerPlot()
                 }
             }
         }, NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK, null)
@@ -741,7 +1494,17 @@ class MainActivity : Activity() {
         adapter?.disableReaderMode(this)
         runCatching { connected?.close() }
         controls(false)
-        status.text = "已取消。請先移開手機再重試。"
+        setStatus("已取消。請先移開手機再重試。")
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        when {
+            drawerOpen -> toggleDrawer(false)
+            armed -> cancel()
+            currentPage != Page.HOME -> showPage(Page.HOME)
+            else -> super.onBackPressed()
+        }
     }
 
     override fun onPause() {

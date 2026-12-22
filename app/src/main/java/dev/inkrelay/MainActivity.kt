@@ -123,6 +123,7 @@ class MainActivity : Activity() {
     @Volatile private var session = 0
     @Volatile private var connected: NfcA? = null
     private var armed = false
+    private var holdingPower = false
 
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
     private fun dpf(n: Float) = n * resources.displayMetrics.density
@@ -960,9 +961,23 @@ class MainActivity : Activity() {
         logHeader.addView(clearLogBtn, LinearLayout.LayoutParams(-2, dp(34)))
         logCard.addView(logHeader, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
 
-        logScrollView = ScrollView(this).apply {
+        logScrollView = object : ScrollView(this) {
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                val canScroll = canScrollVertically(1) || canScrollVertically(-1)
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                        if (canScroll) parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                    }
+                }
+                return super.dispatchTouchEvent(ev)
+            }
+        }.apply {
             background = roundedBg(codeBg, borderColor, 10)
             setPadding(dp(10), dp(8), dp(10), dp(8))
+            isNestedScrollingEnabled = true
         }
         logTextView = TextView(this).apply {
             textSize = 11.5f
@@ -1032,12 +1047,15 @@ class MainActivity : Activity() {
     }
 
     private fun renderLogText() {
+        val wasAtBottom = !logScrollView.canScrollVertically(1)
         logTextView.text = if (logLines.isEmpty()) {
             "開始 NFC 傳送後，這裡會即時顯示封包與電源紀錄。"
         } else {
             logLines.joinToString("\n")
         }
-        logScrollView.post { logScrollView.fullScroll(View.FOCUS_DOWN) }
+        if (wasAtBottom) {
+            logScrollView.post { logScrollView.fullScroll(View.FOCUS_DOWN) }
+        }
     }
 
     private fun setStatus(message: String) {
@@ -1134,7 +1152,11 @@ class MainActivity : Activity() {
         sendButtons.forEach { btn ->
             btn.isEnabled = sendEnabled
             btn.alpha = if (sendEnabled) 1f else 0.4f
-            btn.text = if (active) "取消 NFC 操作" else "用 NFC 傳送"
+            btn.text = when {
+                holdingPower -> "結束 NFC 供電"
+                active -> "取消 NFC 操作"
+                else -> "用 NFC 傳送"
+            }
             btn.background = roundedBg(if (active) warn else teal, null, 12)
         }
         window.decorView.keepScreenOn = active
@@ -1389,8 +1411,8 @@ class MainActivity : Activity() {
                 connected = null
                 runOnUiThread {
                     if (session != token) return@runOnUiThread
-                    nfc.disableReaderMode(this)
                     controls(false)
+                    scanWhileIdle()
                     val memory = result.getOrElse {
                         val msg = it.message ?: "EEPROM 操作失敗。"
                         appendLog("EEPROM error: $msg")
@@ -1424,7 +1446,7 @@ class MainActivity : Activity() {
         claimed.set(false)
         controls(true)
         updateProgress(0)
-        setStatus("請將手機貼近 DV4310-EI 線圈，直到傳送完成。")
+        setStatus("請將手機貼近 DV4310-EI 線圈。若已貼住，請移開再貼一次。")
         nfc.enableReaderMode(this, { tag ->
             if (session != token || !claimed.compareAndSet(false, true)) return@enableReaderMode
             worker.execute {
@@ -1443,10 +1465,12 @@ class MainActivity : Activity() {
                 val outcome = runCatching {
                     val link = checkNotNull(NfcA.get(tag)) { "找不到 NFC-A" }
                     connected = link
-                    link.use {
-                        it.connect()
-                        it.timeout = 1500
-                        check(it.maxTransceiveLength >= 65) { "手機不支援 65-byte NFC 傳輸" }
+                    var keepConnected = false
+                    try {
+                        check(session == token)
+                        link.connect()
+                        link.timeout = 1500
+                        check(link.maxTransceiveLength >= 65) { "手機不支援 65-byte NFC 傳輸" }
                         Panel(log, onPowerStatus = { flags ->
                             val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
                             powerTrace.append(elapsed).append(',').append(flags).append('\n')
@@ -1461,6 +1485,13 @@ class MainActivity : Activity() {
                                 }
                             }
                         }
+                        check(session == token)
+                        keepConnected = true
+                    } finally {
+                        if (!keepConnected) {
+                            runCatching { link.close() }
+                            connected = null
+                        }
                     }
                 }
                 outcome.fold(
@@ -1472,29 +1503,44 @@ class MainActivity : Activity() {
                         .putString("power_status_trace", powerTrace.toString())
                         .apply()
                 }
-                connected = null
                 runOnUiThread {
                     if (session != token) return@runOnUiThread
-                    nfc.disableReaderMode(this)
-                    controls(false)
-                    setStatus(
-                        outcome.fold(
-                            { "97 包均經 MCU 確認，請確認面板畫面。" },
-                            { "已送 $currentProgress 包 · ${it.message ?: it.javaClass.simpleName}。移開手機後重試。" }
-                        )
-                    )
+                    outcome.onSuccess {
+                        holdingPower = true
+                        controls(true)
+                        setStatus("傳圖完成。請繼續貼住，最長 30 秒，或按「結束 NFC 供電」。")
+                        window.decorView.postDelayed({
+                            if (session == token && holdingPower) cancel()
+                        }, 30_000L)
+                    }.onFailure {
+                        controls(false)
+                        scanWhileIdle()
+                        setStatus("已送 $currentProgress 包 · ${it.message ?: it.javaClass.simpleName}。移開手機後重試。")
+                    }
                     if (currentPage == Page.DEBUG) refreshPowerPlot()
                 }
             }
         }, NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK, null)
     }
 
-    private fun cancel() {
+    private fun scanWhileIdle() {
+        adapter?.takeIf { it.isEnabled }?.enableReaderMode(
+            this, { /* Writing requires an explicit action in the app. */ },
+            NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK, null,
+        )
+    }
+
+    private fun cancel(resumeScanning: Boolean = true) {
+        val wasHoldingPower = holdingPower
         session++
+        holdingPower = false
         adapter?.disableReaderMode(this)
         runCatching { connected?.close() }
+        connected = null
         controls(false)
-        setStatus("已取消。請先移開手機再重試。")
+        if (resumeScanning) scanWhileIdle()
+        setStatus(if (wasHoldingPower) "已結束 NFC 供電等待，現在可以移開手機。"
+            else "已取消。請先移開手機再重試。")
     }
 
     @Deprecated("Deprecated in Java")
@@ -1507,8 +1553,13 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        scanWhileIdle()
+    }
+
     override fun onPause() {
-        if (armed) cancel()
+        if (armed) cancel(resumeScanning = false) else adapter?.disableReaderMode(this)
         super.onPause()
     }
 

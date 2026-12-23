@@ -110,7 +110,7 @@ class MainActivity : Activity() {
     private var overlayText = ""
     private var textSizePx = 20f
     private var textPosition = 2 // 0 = top, 1 = center, 2 = bottom
-    private var textStyle = 0    // 0 = 黑字白邊, 1 = 白字黑邊, 2 = 白底黑字
+    private var textStyle = 0    // 0 = 黑字白邊, 1 = 白字黑邊
     private var zoom = 1f
     private var panX = 0f
     private var panY = 0f
@@ -662,7 +662,7 @@ class MainActivity : Activity() {
 
         helperText(styleCard, "文字樣式", 6)
         val styleRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        listOf("黑字白邊", "白字黑邊", "白底黑字").forEachIndexed { idx, label ->
+        listOf("黑字白邊", "白字黑邊").forEachIndexed { idx, label ->
             val btn = outlinedButton(label).apply {
                 setOnClickListener {
                     textStyle = idx
@@ -672,7 +672,7 @@ class MainActivity : Activity() {
             }
             styleButtons.add(btn)
             styleRow.addView(btn, LinearLayout.LayoutParams(0, dp(38), 1f).apply {
-                if (idx < 2) marginEnd = dp(8)
+                if (idx < 1) marginEnd = dp(8)
             })
         }
         styleCard.addView(styleRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(14) })
@@ -1328,30 +1328,15 @@ class MainActivity : Activity() {
                 1 -> (h - totalHeight) / 2f
                 else -> h - totalHeight - margin
             }
-            if (style == 2) {
-                val maxLineWidth = lines.maxOfOrNull { textPaint.measureText(it) } ?: 0f
-                val bgPaint = Paint().apply { color = Color.WHITE }
-                val padX = 8f
-                val padY = 4f
-                val left = (w - maxLineWidth) / 2f - padX
-                val right = (w + maxLineWidth) / 2f + padX
-                oc.drawRect(
-                    left.coerceAtLeast(0f), (blockTop - padY).coerceAtLeast(0f),
-                    right.coerceAtMost(w.toFloat()), (blockTop + totalHeight + padY).coerceAtMost(h.toFloat()),
-                    bgPaint
-                )
+            val strokePaint = Paint(textPaint).apply {
+                this.style = Paint.Style.STROKE
+                strokeWidth = maxOf(2f, textSize / 5f)
+                strokeJoin = Paint.Join.ROUND
+                color = if (style == 0) Color.WHITE else Color.BLACK
             }
-            val strokePaint = if (style == 0 || style == 1) {
-                Paint(textPaint).apply {
-                    this.style = Paint.Style.STROKE
-                    strokeWidth = maxOf(2f, textSize / 5f)
-                    strokeJoin = Paint.Join.ROUND
-                    color = if (style == 0) Color.WHITE else Color.BLACK
-                }
-            } else null
             lines.forEachIndexed { idx, line ->
                 val y = blockTop + idx * lineHeight - fm.ascent
-                strokePaint?.let { oc.drawText(line, w / 2f, y, it) }
+                oc.drawText(line, w / 2f, y, strokePaint)
                 oc.drawText(line, w / 2f, y, textPaint)
             }
             for (i in 0 until w * h) {

@@ -10,6 +10,9 @@ class Panel(
         const val HEIGHT = 176
         const val SIZE = WIDTH * HEIGHT / 8
         const val COUNT = (SIZE + 59) / 60
+        const val CMD_EINK = 0x2E
+        const val CMD_CHECKIN_MODE = 0x30
+        const val MAX_CHECKIN_BYTES = 32
         val POWER_THRESHOLDS_UA = listOf(500, 1250, 2500, 5000)
 
         fun frame(image: ByteArray, index: Int): ByteArray {
@@ -19,12 +22,30 @@ class Panel(
             // B1 is the RF TxRU command. UART begins at 2E.
             val bytes = ByteArray(length + 5)
             bytes[0] = 0xB1.toByte()
-            bytes[1] = 0x2E
+            bytes[1] = CMD_EINK.toByte()
             bytes[2] = length.toByte()
             bytes[3] = index.toByte()
             image.copyInto(bytes, 4, start, start + length)
             var xor = length xor index
             for (i in 4 until bytes.lastIndex) xor = xor xor bytes[i].toInt()
+            bytes[bytes.lastIndex] = xor.toByte()
+            return bytes
+        }
+
+        fun checkInFrame(payload: ByteArray, type: Int = 0x01): ByteArray {
+            require(payload.size in 1..MAX_CHECKIN_BYTES) {
+                "名稱長度需為 1–$MAX_CHECKIN_BYTES bytes"
+            }
+            val length = payload.size
+            // [B1] [30] [length] [type] [payload...] [xor]
+            val bytes = ByteArray(length + 5)
+            bytes[0] = 0xB1.toByte()
+            bytes[1] = CMD_CHECKIN_MODE.toByte()
+            bytes[2] = length.toByte()
+            bytes[3] = (type and 0xFF).toByte()
+            payload.copyInto(bytes, 4)
+            var xor = length xor (type and 0xFF)
+            for (i in 4 until bytes.lastIndex) xor = xor xor (bytes[i].toInt() and 0xFF)
             bytes[bytes.lastIndex] = xor.toByte()
             return bytes
         }
@@ -82,37 +103,38 @@ class Panel(
             last.joinToString(" ") { "%02X".format(it) })
     }
 
-    private fun waitForPacketAck(index: Int) {
-        // TxRU only confirms receipt by the SIC4310. The STM8 sends 2E
-        // after processing the packet (or 1F when its checksum is invalid).
+    private fun waitForCommandAck(expectedAck: Int, label: String) {
+        // TxRU only confirms receipt by the SIC4310. The STM8 replies with
+        // expectedAck after processing the packet (or 1F on error/checksum mismatch).
         val deadline = System.nanoTime() + 10_000_000_000L
         while (true) {
             val reply = command(0xB2, 0)
             val status = reply[0].toInt() and 255
             check(isAck(status) || (status and 0x80 != 0 && status and 0x45 == 0)) {
-                log("packet=${index + 1}/$COUNT RxRU error=${hex(reply)}")
-                "第 ${index + 1} 包 MCU 回應錯誤 %02X".format(status)
+                log("$label RxRU error=${hex(reply)}")
+                "$label MCU 回應錯誤 %02X".format(status)
             }
             if (status and 0x80 == 0 || status and 2 == 0) {
                 val data = reply.drop(1).map { it.toInt() and 255 }
-                if (0x1F in data || 0x2E in data) {
-                    log("packet=${index + 1}/$COUNT STM8 reply=${hex(reply)}")
-                    check(0x1F !in data) { "第 ${index + 1} 包 MCU 校驗失敗" }
+                if (0x1F in data || expectedAck in data) {
+                    log("$label STM8 reply=${hex(reply)}")
+                    check(0x1F !in data) { "$label MCU 校驗失敗" }
                     return
                 }
             }
             if (status and 0x80 != 0 && status and 0x38 != 0) {
-                log("packet=${index + 1}/$COUNT RxRU power warning=${hex(reply)}")
-                waitForPowerReady(2_000, "第 ${index + 1} 包")
+                log("$label RxRU power warning=${hex(reply)}")
+                waitForPowerReady(2_000, label)
             }
-            check(System.nanoTime() < deadline) { "第 ${index + 1} 包 MCU 未確認，請移開手機後重試" }
+            check(System.nanoTime() < deadline) { "$label MCU 未確認，請移開手機後重試" }
             Thread.sleep(5)
         }
     }
 
-    fun send(image: ByteArray, powerLevel: Int? = null, update: (Int, String) -> Unit) {
-        require(image.size == SIZE)
-        require(powerLevel == null || powerLevel in POWER_THRESHOLDS_UA.indices)
+    private fun waitForPacketAck(index: Int) =
+        waitForCommandAck(CMD_EINK, "packet=${index + 1}/$COUNT")
+
+    private fun preparePanel(powerLevel: Int?, update: (Int, String) -> Unit) {
         update(0, "檢查面板電源")
         read(1)
         command(0xB4, 255)
@@ -189,6 +211,32 @@ class Panel(
         wake(direction and 0x76, mode and 0x76)
         update(0, "等待面板電力與 UART 就緒")
         waitForPowerReady(8_000, "傳送前")
+    }
+
+    fun sendCheckIn(payload: ByteArray, type: Int = 0x01, update: (String) -> Unit) {
+        val frameBytes = checkInFrame(payload, type)
+        preparePanel(null) { _, message -> update(message) }
+        var polls = 0
+        while (read(11) and 0x80 == 0) {
+            check(++polls <= 100) { "簽到等待 GPIO7 逾時" }
+            Thread.sleep(5)
+        }
+        log("checkin TxRU send len=${payload.size} type=%02X".format(type and 0xFF))
+        val response = exchange(frameBytes)
+        log("checkin TxRU reply=${hex(response)}")
+        val status = response.firstOrNull()?.toInt()?.and(255)
+        check(status != null && (isAck(status) || isPowerFault(status))) {
+            "簽到回應 " + response.joinToString(" ") { "%02X".format(it) }
+        }
+        if (isPowerFault(status)) waitForPowerReady(2_000, "簽到")
+        waitForCommandAck(CMD_CHECKIN_MODE, "checkin")
+        update("簽到已確認，STM8 正在傳送至 STM32")
+    }
+
+    fun send(image: ByteArray, powerLevel: Int? = null, update: (Int, String) -> Unit) {
+        require(image.size == SIZE)
+        require(powerLevel == null || powerLevel in POWER_THRESHOLDS_UA.indices)
+        preparePanel(powerLevel, update)
         var previousSendNs = 0L
         for (index in 0 until COUNT) {
             val limit = if (index == 2) 1000 else 100

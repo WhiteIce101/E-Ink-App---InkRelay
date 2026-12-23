@@ -79,6 +79,9 @@ class MainActivity : Activity() {
     private lateinit var textOverlayHint: TextView
     private lateinit var textSizeBar: SeekBar
     private lateinit var textSizeLabel: TextView
+    private lateinit var checkInInput: EditText
+    private lateinit var checkInCountLabel: TextView
+    private lateinit var checkInBtn: Button
     private val posButtons = mutableListOf<Button>()
     private val styleButtons = mutableListOf<Button>()
 
@@ -706,6 +709,53 @@ class MainActivity : Activity() {
         sizeRow.addView(textSizeBar, LinearLayout.LayoutParams(0, -2, 1f))
         styleCard.addView(sizeRow)
 
+        // Check-in card (CMD_CHECKIN_MODE = 0x30 -> STM8 -> UART CHECKIN,<name>\n -> STM32)
+        val checkInCard = makeCard(page)
+        sectionTitle(checkInCard, "簽到 / 名稱回報 (Check-in)", 4)
+        helperText(checkInCard, "透過 NFC 送出 CMD 0x30，STM8 會以 UART 傳送 CHECKIN,名稱 給 STM32。", 8)
+        checkInInput = EditText(this).apply {
+            hint = "輸入名稱（例如 Alice）"
+            textSize = 15f
+            setTextColor(ink)
+            setHintTextColor(muted)
+            isSingleLine = true
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedBg(codeBg, borderColor, 10)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    updateCheckInCounter()
+                }
+            })
+        }
+        checkInCard.addView(checkInInput, LinearLayout.LayoutParams(-1, -2).apply {
+            bottomMargin = dp(6)
+        })
+        checkInCountLabel = TextView(this).apply {
+            text = "0 / ${Panel.MAX_CHECKIN_BYTES} bytes"
+            textSize = 12f
+            setTextColor(muted)
+        }
+        checkInCard.addView(checkInCountLabel, LinearLayout.LayoutParams(-1, -2).apply {
+            bottomMargin = dp(10)
+        })
+        checkInBtn = primaryButton(checkInCard, "傳送簽到 (NFC)", ink, marginBottomDp = 0)
+        checkInBtn.setOnClickListener {
+            if (armed) return@setOnClickListener
+            val clean = checkInInput.text.toString().replace(",", " ").replace("\n", " ").replace("\r", " ").trim()
+            val payload = clean.toByteArray(Charsets.UTF_8)
+            if (payload.isEmpty()) {
+                setStatus("請先輸入簽到名稱。")
+                return@setOnClickListener
+            }
+            if (payload.size > Panel.MAX_CHECKIN_BYTES) {
+                setStatus("名稱太長（${payload.size} / ${Panel.MAX_CHECKIN_BYTES} bytes），請縮短後再試。")
+                return@setOnClickListener
+            }
+            startCheckIn(clean, payload)
+        }
+
         addTransferCard(page)
     }
 
@@ -1140,6 +1190,10 @@ class MainActivity : Activity() {
         textSizeBar.isEnabled = textEnabled
         textSizeBar.alpha = textAlpha
         textSizeLabel.alpha = textAlpha
+        checkInInput.isEnabled = textEnabled
+        checkInInput.alpha = textAlpha
+        checkInBtn.isEnabled = textEnabled && isCheckInInputValid()
+        checkInBtn.alpha = if (checkInBtn.isEnabled) 1f else 0.4f
         posButtons.forEach { it.isEnabled = textEnabled; it.alpha = textAlpha }
         styleButtons.forEach { it.isEnabled = textEnabled; it.alpha = textAlpha }
 
@@ -1503,6 +1557,97 @@ class MainActivity : Activity() {
                         setStatus("已送 $currentProgress 包 · ${it.message ?: it.javaClass.simpleName}。移開手機後重試。")
                     }
                     if (currentPage == Page.DEBUG) refreshPowerPlot()
+                }
+            }
+        }, NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK, null)
+    }
+
+    private fun isCheckInInputValid(): Boolean {
+        val clean = checkInInput.text.toString().replace(",", " ").replace("\n", " ").replace("\r", " ").trim()
+        val size = clean.toByteArray(Charsets.UTF_8).size
+        return size in 1..Panel.MAX_CHECKIN_BYTES
+    }
+
+    private fun updateCheckInCounter() {
+        val clean = checkInInput.text.toString().replace(",", " ").replace("\n", " ").replace("\r", " ").trim()
+        val size = clean.toByteArray(Charsets.UTF_8).size
+        checkInCountLabel.text = "$size / ${Panel.MAX_CHECKIN_BYTES} bytes"
+        checkInCountLabel.setTextColor(if (size > Panel.MAX_CHECKIN_BYTES) warn else muted)
+        if (!armed) {
+            checkInBtn.isEnabled = size in 1..Panel.MAX_CHECKIN_BYTES
+            checkInBtn.alpha = if (checkInBtn.isEnabled) 1f else 0.4f
+        }
+    }
+
+    private fun startCheckIn(displayName: String, payload: ByteArray, type: Int = 0x01) {
+        val nfc = adapter
+        if (nfc == null || !nfc.isEnabled) {
+            setStatus("請確認手機支援 NFC 並在設定開啟 NFC。")
+            return
+        }
+        val token = ++session
+        claimed.set(false)
+        controls(true)
+        updateProgress(0)
+        setStatus("請將手機貼近 DV4310-EI 以傳送簽到「$displayName」。若已貼住，請移開再貼一次。")
+        nfc.enableReaderMode(this, { tag ->
+            if (session != token || !claimed.compareAndSet(false, true)) return@enableReaderMode
+            worker.execute {
+                if (session != token) return@execute
+                val startedAt = android.os.SystemClock.elapsedRealtime()
+                val log: (String) -> Unit = { message ->
+                    val elapsed = android.os.SystemClock.elapsedRealtime() - startedAt
+                    val formatted = "session=$token +${elapsed}ms $message"
+                    android.util.Log.d("InkRelayNfc", formatted)
+                    runOnUiThread {
+                        if (!isDestroyed) appendLog(formatted)
+                    }
+                }
+                log("check-in started: name='$displayName' (${payload.size} bytes)")
+                val outcome = runCatching {
+                    val link = checkNotNull(NfcA.get(tag)) { "找不到 NFC-A" }
+                    connected = link
+                    var keepConnected = false
+                    try {
+                        check(session == token)
+                        link.connect()
+                        link.timeout = 1500
+                        check(link.maxTransceiveLength >= payload.size + 5) { "手機不支援此長度 NFC 傳輸" }
+                        Panel(log) { frame ->
+                            check(session == token)
+                            link.transceive(frame)
+                        }.sendCheckIn(payload, type) { message ->
+                            runOnUiThread {
+                                if (token == session) setStatus(message)
+                            }
+                        }
+                        check(session == token)
+                        keepConnected = true
+                    } finally {
+                        if (!keepConnected) {
+                            runCatching { link.close() }
+                            connected = null
+                        }
+                    }
+                }
+                outcome.fold(
+                    { log("check-in complete") },
+                    { log("check-in stopped: ${it.javaClass.simpleName}: ${it.message}") },
+                )
+                runOnUiThread {
+                    if (session != token) return@runOnUiThread
+                    outcome.onSuccess {
+                        holdingPower = true
+                        controls(true)
+                        setStatus("簽到「$displayName」已確認！請繼續貼住最長 30 秒，或按「結束 NFC 供電」。")
+                        window.decorView.postDelayed({
+                            if (session == token && holdingPower) cancel()
+                        }, 30_000L)
+                    }.onFailure {
+                        controls(false)
+                        scanWhileIdle()
+                        setStatus("簽到失敗 · ${it.message ?: it.javaClass.simpleName}。移開手機後重試。")
+                    }
                 }
             }
         }, NfcAdapter.FLAG_READER_NFC_A or NfcAdapter.FLAG_READER_SKIP_NDEF_CHECK, null)

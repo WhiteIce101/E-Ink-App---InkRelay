@@ -965,7 +965,7 @@ class MainActivity : Activity() {
         chartCard.addView(chartHeader, LinearLayout.LayoutParams(-1, -2).apply {
             bottomMargin = dp(6)
         })
-        helperText(chartCard, "SCAP / XVDD / UART：每個點代表一次讀取（1 = 就緒，0 = 未就緒）。", 8)
+        helperText(chartCard, "SCAP / XVDD / UART / RSPW（備用功率）。每個點是一次讀取，1 為就緒。", 8)
         powerPlotContainer = FrameLayout(this)
         chartCard.addView(powerPlotContainer, LinearLayout.LayoutParams(-1, -2))
 

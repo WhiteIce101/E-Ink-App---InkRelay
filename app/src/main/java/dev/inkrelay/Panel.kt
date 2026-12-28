@@ -54,6 +54,7 @@ class Panel(
     private fun command(vararg bytes: Int): ByteArray {
         val result = exchange(ByteArray(bytes.size) { bytes[it].toByte() })
         if (bytes[0] == 0xB5 && bytes[1] == 1) {
+            lastPowerSampleNs = System.nanoTime()
             log("Power_Status reply=${hex(result)}")
             if (result.size >= 2) onPowerStatus(result[1].toInt() and 255)
         }
@@ -83,24 +84,23 @@ class Panel(
     private fun isPowerFault(status: Int) =
         status and 0x80 != 0 && status and 0x47 == 0 && status and 0x38 != 0
 
-    private fun waitForPowerReady(timeoutMs: Long, stage: String) {
-        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
-        var last = byteArrayOf()
-        do {
-            last = command(0xB5, 1)
-            // Power_Status bits 2 and 3 indicate XVDD and UART readiness.
-            if (last.size >= 2 && last[1].toInt() and 0x1F == last[1].toInt() &&
-                last[1].toInt() and 0x0C == 0x0C) {
-                command(0xB4, 0x38)
-                val verified = command(0xB5, 1)
-                if (verified.size >= 2 && isAck(verified[0].toInt() and 255) &&
-                    verified[1].toInt() and 0x0C == 0x0C) return
-                last = verified
-            }
-            Thread.sleep(20)
-        } while (System.nanoTime() < deadline)
-        error("$stage NFC 電力或 UART 未就緒，請調整手機位置。狀態 " +
-            last.joinToString(" ") { "%02X".format(it) })
+    private var lastPowerSampleNs: Long? = null
+
+    private fun samplePower(force: Boolean = false) {
+        val now = System.nanoTime()
+        val previous = lastPowerSampleNs
+        if (force || previous == null || now - previous >= 100_000_000L) {
+            lastPowerSampleNs = now
+            runCatching { read(1) }.onFailure { log("Power_Status sample failed: ${it.message}") }
+        }
+    }
+
+    private fun waitForStartupPower(mask: Int) {
+        log("等待上電 Power_Status mask=%02X".format(mask))
+        while ((read(1) and mask) != mask) {
+            Thread.sleep(500)
+        }
+        log("上電條件已就緒 Power_Status mask=%02X".format(mask))
     }
 
     private fun waitForCommandAck(expectedAck: Int, label: String) {
@@ -108,6 +108,7 @@ class Panel(
         // expectedAck after processing the packet (or 1F on error/checksum mismatch).
         val deadline = System.nanoTime() + 10_000_000_000L
         while (true) {
+            samplePower()
             val reply = command(0xB2, 0)
             val status = reply[0].toInt() and 255
             check(isAck(status) || (status and 0x80 != 0 && status and 0x45 == 0)) {
@@ -124,7 +125,7 @@ class Panel(
             }
             if (status and 0x80 != 0 && status and 0x38 != 0) {
                 log("$label RxRU power warning=${hex(reply)}")
-                waitForPowerReady(2_000, label)
+                command(0xB4, 0x38)
             }
             check(System.nanoTime() < deadline) { "$label MCU 未確認，請移開手機後重試" }
             Thread.sleep(5)
@@ -162,17 +163,14 @@ class Panel(
             log("PW_LV test requested level=${powerLevel.toString(2).padStart(2, '0')} " +
                 "threshold=${POWER_THRESHOLDS_UA[powerLevel]} uA")
             write(0x0D, config)
+            waitForStartupPower(0x10)
             write(0x0D, config or 0x02)
             val verified = read(0x0D)
             log("PW_LV test Peripheral_Config readback=%02X".format(verified))
             check((verified and 0x37) == (config or 0x02)) { "PW_LV 測試設定未生效" }
         }
-        val deadline = System.nanoTime() + 15_000_000_000L
         val readyMask = if (powerLevel == null) 0x10 else 0x16 // SCAP, plus XVDD and reserve power in a test.
-        while ((read(1) and readyMask) != readyMask) {
-            check(System.nanoTime() < deadline) { "電源未就緒，請調整手機位置" }
-            Thread.sleep(20)
-        }
+        waitForStartupPower(readyMask)
         command(0xB4, 255)
         // GPIO3 wakes the STM8. GPIO7 is the MCU's ready signal.
         fun wake(dir: Int, gpioMode: Int) {
@@ -209,8 +207,8 @@ class Panel(
         write(8, direction and 0x76)
         write(9, mode and 0x76)
         wake(direction and 0x76, mode and 0x76)
-        update(0, "等待面板電力與 UART 就緒")
-        waitForPowerReady(8_000, "傳送前")
+        log("STM8 ID 已確認，準備等待 GPIO7")
+        samplePower(force = true)
     }
 
     fun sendCheckIn(payload: ByteArray, type: Int = 0x01, update: (String) -> Unit) {
@@ -219,6 +217,7 @@ class Panel(
         var polls = 0
         while (read(11) and 0x80 == 0) {
             check(++polls <= 100) { "簽到等待 GPIO7 逾時" }
+            samplePower()
             Thread.sleep(5)
         }
         log("checkin TxRU send len=${payload.size} type=%02X".format(type and 0xFF))
@@ -228,8 +227,8 @@ class Panel(
         check(status != null && (isAck(status) || isPowerFault(status))) {
             "簽到回應 " + response.joinToString(" ") { "%02X".format(it) }
         }
-        if (isPowerFault(status)) waitForPowerReady(2_000, "簽到")
         waitForCommandAck(CMD_CHECKIN_MODE, "checkin")
+        samplePower(force = true)
         update("簽到已確認，STM8 正在傳送至 STM32")
     }
 
@@ -243,8 +242,10 @@ class Panel(
             var polls = 0
             while (read(11) and 0x80 == 0) {
                 check(++polls <= limit) { "第 ${index + 1} 包等待 GPIO7 逾時" }
+                samplePower()
                 Thread.sleep(5)
             }
+            samplePower()
             val sentAt = System.nanoTime()
             val gap = if (index == 0) "first" else "${(sentAt - previousSendNs) / 1_000_000L}ms"
             previousSendNs = sentAt
@@ -257,7 +258,6 @@ class Panel(
             }
             // Power errors may still mean the data was forwarded to the MCU.
             // Wait for its acknowledgement, never resend an ambiguous packet.
-            if (isPowerFault(status)) waitForPowerReady(2_000, "第 ${index + 1} 包")
             val isFinalPacket = index == COUNT - 1
             if (isFinalPacket) {
                 log("UART handoff checkpoint: waiting for final STM8 NFC ACK (packet=$COUNT/$COUNT)")
@@ -266,6 +266,7 @@ class Panel(
             if (isFinalPacket) {
                 val elapsedMs = (System.nanoTime() - sentAt) / 1_000_000L
                 log("UART handoff checkpoint: final STM8 NFC ACK received after ${elapsedMs}ms (packet=$COUNT/$COUNT)")
+                samplePower(force = true)
                 log("UART handoff check: with DONE-enabled STM8 firmware, check MB1779B LD2 or ChirpStack for DONE")
             }
             update(index + 1, "傳送中，請保持手機貼近線圈")

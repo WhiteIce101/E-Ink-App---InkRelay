@@ -19,7 +19,7 @@ internal class PowerStatusPlot(
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         setMeasuredDimension(
             resolveSize((300 * density).toInt(), widthMeasureSpec),
-            resolveSize((216 * density).toInt(), heightMeasureSpec),
+            resolveSize((272 * density).toInt(), heightMeasureSpec),
         )
     }
 
@@ -28,7 +28,7 @@ internal class PowerStatusPlot(
         val left = 85 * density
         val right = width - 28 * density
         val endMs = samples.last().elapsedMs.coerceAtLeast(1)
-        val lanes = listOf("SCAP" to 0x10, "XVDD" to 0x04, "UART" to 0x08)
+        val lanes = listOf("SCAP" to 0x10, "XVDD" to 0x04, "UART" to 0x08, "RSPW" to 0x02)
         lanes.forEachIndexed { index, (name, mask) ->
             val ready = (24 + index * 56) * density
             val unready = ready + 23 * density
@@ -47,8 +47,8 @@ internal class PowerStatusPlot(
             }
         }
         paint.color = Color.DKGRAY
-        canvas.drawText("0 s", left, 190 * density, paint)
+        canvas.drawText("0 s", left, 246 * density, paint)
         val end = String.format(Locale.ROOT, "%.2f s", endMs / 1000.0)
-        canvas.drawText(end, right - paint.measureText(end), 190 * density, paint)
+        canvas.drawText(end, right - paint.measureText(end), 246 * density, paint)
     }
 }

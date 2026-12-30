@@ -11,6 +11,7 @@ class Panel(
         const val SIZE = WIDTH * HEIGHT / 8
         const val COUNT = (SIZE + 59) / 60
         const val CMD_EINK = 0x2E
+        private const val CMD_EINK_RESTART = 0x32
         const val CMD_CHECKIN_MODE = 0x30
         const val MAX_CHECKIN_BYTES = 32
         val POWER_THRESHOLDS_UA = listOf(500, 1250, 2500, 5000)
@@ -225,7 +226,33 @@ class Panel(
         require(image.size == SIZE)
         require(powerLevel == null || powerLevel in POWER_THRESHOLDS_UA.indices)
         preparePanel(powerLevel, update)
-        val unconfirmedPackets = mutableListOf<Int>()
+        try {
+            sendImagePackets(image, update)
+        } catch (error: CommandAckException) {
+            log("重新傳送影像：${error.message}")
+            update(0, "等待 NFC 供電恢復")
+            val deadline = System.nanoTime() + 3_000_000_000L
+            var readySince: Long? = null
+            while (true) {
+                val ready = read(1) and 0x0C == 0x0C
+                val now = System.nanoTime()
+                readySince = if (ready) readySince ?: now else null
+                if (readySince != null && now - readySince >= 200_000_000L) break
+                check(now < deadline) { "NFC 供電未恢復，請重新貼近後再試" }
+                Thread.sleep(25)
+            }
+            preparePanel(powerLevel, update)
+            val reply = command(0xB1, CMD_EINK_RESTART)
+            val status = reply[0].toInt() and 255
+            check(isAck(status) || isPowerFault(status)) {
+                "STM8 重啟刷新指令失敗：${hex(reply)}"
+            }
+            waitForCommandAck(CMD_EINK_RESTART, "restart")
+            sendImagePackets(image, update)
+        }
+    }
+
+    private fun sendImagePackets(image: ByteArray, update: (Int, String) -> Unit) {
         var previousSendNs = 0L
         for (index in 0 until COUNT) {
             val packetNumber = index + 1
@@ -234,8 +261,7 @@ class Panel(
             var polls = 0
             while (read(11) and 0x80 == 0) {
                 if (++polls >= limit) {
-                    log("$label GPIO7 逾時，繼續嘗試傳送")
-                    break
+                    throw CommandAckException("$label 等待 GPIO7 逾時")
                 }
                 samplePower()
                 Thread.sleep(5)
@@ -249,7 +275,7 @@ class Panel(
             log("$label TxRU reply=${hex(response)}")
             val status = response.firstOrNull()?.toInt()?.and(255)
             val isFinalPacket = index == COUNT - 1
-            val packetError = try {
+            try {
                 if (status == null || (!isAck(status) && !isPowerFault(status))) {
                     throw CommandAckException("$label TxRU 回應錯誤 ${hex(response)}")
                 }
@@ -260,23 +286,20 @@ class Panel(
                 // early packets and the final panel shutdown time to complete.
                 val timeoutMs = if (packetNumber <= 3 || isFinalPacket) 10_000L else 500L
                 waitForCommandAck(CMD_EINK, label, timeoutMs)
-                null
             } catch (error: CommandAckException) {
-                error
+                if (isFinalPacket) {
+                    // A lost final ACK may follow an already completed refresh and UART handoff.
+                    throw IllegalStateException("最後一包未確認，請先確認面板畫面", error)
+                }
+                throw error
             }
-            if (packetError != null) {
-                unconfirmedPackets.add(packetNumber)
-                log("$label 未確認：${packetError.message}")
-            } else if (isFinalPacket) {
+            if (isFinalPacket) {
                 val elapsedMs = (System.nanoTime() - sentAt) / 1_000_000L
                 log("UART handoff checkpoint: final STM8 NFC ACK received after ${elapsedMs}ms (packet=$COUNT/$COUNT)")
                 samplePower(force = true)
                 log("UART handoff check: with DONE-enabled STM8 firmware, check MB1779B LD2 or ChirpStack for DONE")
             }
             update(packetNumber, "傳送中，請保持手機貼近線圈")
-        }
-        check(unconfirmedPackets.isEmpty()) {
-            "已嘗試傳送 $COUNT 包，但以下封包未確認：${unconfirmedPackets.joinToString("、")}"
         }
     }
 }

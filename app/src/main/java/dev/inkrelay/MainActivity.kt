@@ -1547,10 +1547,7 @@ class MainActivity : Activity() {
                     outcome.onSuccess {
                         holdingPower = true
                         controls(true)
-                        setStatus("傳圖完成。請繼續貼住，最長 30 秒，或按「結束 NFC 供電」。")
-                        window.decorView.postDelayed({
-                            if (session == token && holdingPower) cancel()
-                        }, 30_000L)
+                        setStatus("傳圖完成。請繼續貼住，供電結束時按「結束 NFC 供電」。")
                     }.onFailure {
                         controls(false)
                         scanWhileIdle()
@@ -1639,10 +1636,7 @@ class MainActivity : Activity() {
                     outcome.onSuccess {
                         holdingPower = true
                         controls(true)
-                        setStatus("簽到「$displayName」已確認！請繼續貼住最長 30 秒，或按「結束 NFC 供電」。")
-                        window.decorView.postDelayed({
-                            if (session == token && holdingPower) cancel()
-                        }, 30_000L)
+                        setStatus("簽到「$displayName」已確認！請繼續貼住，供電結束時按「結束 NFC 供電」。")
                     }.onFailure {
                         controls(false)
                         scanWhileIdle()
@@ -1664,7 +1658,7 @@ class MainActivity : Activity() {
         val wasHoldingPower = holdingPower
         session++
         holdingPower = false
-        adapter?.disableReaderMode(this)
+        if (!resumeScanning) adapter?.disableReaderMode(this)
         runCatching { connected?.close() }
         connected = null
         controls(false)

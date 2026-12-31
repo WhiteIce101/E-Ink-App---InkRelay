@@ -11,6 +11,7 @@ class Panel(
         const val SIZE = WIDTH * HEIGHT / 8
         const val COUNT = (SIZE + 59) / 60
         const val CMD_EINK = 0x2E
+        private const val CMD_EINK_RESTART = 0x32
         const val CMD_CHECKIN_MODE = 0x30
         const val MAX_CHECKIN_BYTES = 32
         val POWER_THRESHOLDS_UA = listOf(500, 1250, 2500, 5000)
@@ -95,31 +96,25 @@ class Panel(
         }
     }
 
-    private fun waitForStartupPower(mask: Int) {
-        log("等待上電 Power_Status mask=%02X".format(mask))
-        while ((read(1) and mask) != mask) {
-            Thread.sleep(500)
-        }
-        log("上電條件已就緒 Power_Status mask=%02X".format(mask))
-    }
+    private class CommandAckException(message: String) : IllegalStateException(message)
 
-    private fun waitForCommandAck(expectedAck: Int, label: String) {
+    private fun waitForCommandAck(expectedAck: Int, label: String, timeoutMs: Long = 10_000) {
         // TxRU only confirms receipt by the SIC4310. The STM8 replies with
         // expectedAck after processing the packet (or 1F on error/checksum mismatch).
-        val deadline = System.nanoTime() + 10_000_000_000L
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
         while (true) {
             samplePower()
             val reply = command(0xB2, 0)
             val status = reply[0].toInt() and 255
-            check(isAck(status) || (status and 0x80 != 0 && status and 0x45 == 0)) {
+            if (!isAck(status) && (status and 0x80 == 0 || status and 0x45 != 0)) {
                 log("$label RxRU error=${hex(reply)}")
-                "$label MCU 回應錯誤 %02X".format(status)
+                throw CommandAckException("$label MCU 回應錯誤 %02X".format(status))
             }
             if (status and 0x80 == 0 || status and 2 == 0) {
                 val data = reply.drop(1).map { it.toInt() and 255 }
                 if (0x1F in data || expectedAck in data) {
                     log("$label STM8 reply=${hex(reply)}")
-                    check(0x1F !in data) { "$label MCU 校驗失敗" }
+                    if (0x1F in data) throw CommandAckException("$label MCU 校驗失敗")
                     return
                 }
             }
@@ -127,16 +122,14 @@ class Panel(
                 log("$label RxRU power warning=${hex(reply)}")
                 command(0xB4, 0x38)
             }
-            check(System.nanoTime() < deadline) { "$label MCU 未確認，請移開手機後重試" }
+            if (System.nanoTime() >= deadline) {
+                throw CommandAckException("$label MCU 未確認")
+            }
             Thread.sleep(5)
         }
     }
 
-    private fun waitForPacketAck(index: Int) =
-        waitForCommandAck(CMD_EINK, "packet=${index + 1}/$COUNT")
-
     private fun preparePanel(powerLevel: Int?, update: (Int, String) -> Unit) {
-        update(0, "檢查面板電源")
         read(1)
         command(0xB4, 255)
         val direction = read(8) and 0xFE
@@ -163,14 +156,11 @@ class Panel(
             log("PW_LV test requested level=${powerLevel.toString(2).padStart(2, '0')} " +
                 "threshold=${POWER_THRESHOLDS_UA[powerLevel]} uA")
             write(0x0D, config)
-            waitForStartupPower(0x10)
             write(0x0D, config or 0x02)
             val verified = read(0x0D)
             log("PW_LV test Peripheral_Config readback=%02X".format(verified))
             check((verified and 0x37) == (config or 0x02)) { "PW_LV 測試設定未生效" }
         }
-        val readyMask = if (powerLevel == null) 0x10 else 0x16 // SCAP, plus XVDD and reserve power in a test.
-        waitForStartupPower(readyMask)
         command(0xB4, 255)
         // GPIO3 wakes the STM8. GPIO7 is the MCU's ready signal.
         fun wake(dir: Int, gpioMode: Int) {
@@ -236,12 +226,43 @@ class Panel(
         require(image.size == SIZE)
         require(powerLevel == null || powerLevel in POWER_THRESHOLDS_UA.indices)
         preparePanel(powerLevel, update)
+        try {
+            sendImagePackets(image, update)
+        } catch (error: CommandAckException) {
+            log("重新傳送影像：${error.message}")
+            update(0, "等待 NFC 供電恢復")
+            val deadline = System.nanoTime() + 3_000_000_000L
+            var readySince: Long? = null
+            while (true) {
+                val ready = read(1) and 0x0C == 0x0C
+                val now = System.nanoTime()
+                readySince = if (ready) readySince ?: now else null
+                if (readySince != null && now - readySince >= 200_000_000L) break
+                check(now < deadline) { "NFC 供電未恢復，請重新貼近後再試" }
+                Thread.sleep(25)
+            }
+            preparePanel(powerLevel, update)
+            val reply = command(0xB1, CMD_EINK_RESTART)
+            val status = reply[0].toInt() and 255
+            check(isAck(status) || isPowerFault(status)) {
+                "STM8 重啟刷新指令失敗：${hex(reply)}"
+            }
+            waitForCommandAck(CMD_EINK_RESTART, "restart")
+            sendImagePackets(image, update)
+        }
+    }
+
+    private fun sendImagePackets(image: ByteArray, update: (Int, String) -> Unit) {
         var previousSendNs = 0L
         for (index in 0 until COUNT) {
+            val packetNumber = index + 1
+            val label = "packet=$packetNumber/$COUNT"
             val limit = if (index == 2) 1000 else 100
             var polls = 0
             while (read(11) and 0x80 == 0) {
-                check(++polls <= limit) { "第 ${index + 1} 包等待 GPIO7 逾時" }
+                if (++polls >= limit) {
+                    throw CommandAckException("$label 等待 GPIO7 逾時")
+                }
                 samplePower()
                 Thread.sleep(5)
             }
@@ -249,27 +270,36 @@ class Panel(
             val sentAt = System.nanoTime()
             val gap = if (index == 0) "first" else "${(sentAt - previousSendNs) / 1_000_000L}ms"
             previousSendNs = sentAt
-            log("packet=${index + 1}/$COUNT TxRU send gap=$gap")
+            log("$label TxRU send gap=$gap")
             val response = exchange(frame(image, index))
-            log("packet=${index + 1}/$COUNT TxRU reply=${hex(response)}")
+            log("$label TxRU reply=${hex(response)}")
             val status = response.firstOrNull()?.toInt()?.and(255)
-            check(status != null && (isAck(status) || isPowerFault(status))) {
-                "第 ${index + 1} 包回應 " + response.joinToString(" ") { "%02X".format(it) }
-            }
-            // Power errors may still mean the data was forwarded to the MCU.
-            // Wait for its acknowledgement, never resend an ambiguous packet.
             val isFinalPacket = index == COUNT - 1
-            if (isFinalPacket) {
-                log("UART handoff checkpoint: waiting for final STM8 NFC ACK (packet=$COUNT/$COUNT)")
+            try {
+                if (status == null || (!isAck(status) && !isPowerFault(status))) {
+                    throw CommandAckException("$label TxRU 回應錯誤 ${hex(response)}")
+                }
+                if (isFinalPacket) {
+                    log("UART handoff checkpoint: waiting for final STM8 NFC ACK ($label)")
+                }
+                // Startup includes a screen clear before the first ACK. Give
+                // early packets and the final panel shutdown time to complete.
+                val timeoutMs = if (packetNumber <= 3 || isFinalPacket) 10_000L else 500L
+                waitForCommandAck(CMD_EINK, label, timeoutMs)
+            } catch (error: CommandAckException) {
+                if (isFinalPacket) {
+                    // A lost final ACK may follow an already completed refresh and UART handoff.
+                    throw IllegalStateException("最後一包未確認，請先確認面板畫面", error)
+                }
+                throw error
             }
-            waitForPacketAck(index)
             if (isFinalPacket) {
                 val elapsedMs = (System.nanoTime() - sentAt) / 1_000_000L
                 log("UART handoff checkpoint: final STM8 NFC ACK received after ${elapsedMs}ms (packet=$COUNT/$COUNT)")
                 samplePower(force = true)
                 log("UART handoff check: with DONE-enabled STM8 firmware, check MB1779B LD2 or ChirpStack for DONE")
             }
-            update(index + 1, "傳送中，請保持手機貼近線圈")
+            update(packetNumber, "傳送中，請保持手機貼近線圈")
         }
     }
 }

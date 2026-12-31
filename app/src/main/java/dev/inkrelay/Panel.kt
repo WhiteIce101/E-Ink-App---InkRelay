@@ -1,11 +1,16 @@
 package dev.inkrelay
 
-class Panel(private val exchange: (ByteArray) -> ByteArray) {
+class Panel(
+    private val log: (String) -> Unit = {},
+    private val onPowerStatus: (Int) -> Unit = {},
+    private val exchange: (ByteArray) -> ByteArray,
+) {
     companion object {
         const val WIDTH = 264
         const val HEIGHT = 176
         const val SIZE = WIDTH * HEIGHT / 8
         const val COUNT = (SIZE + 59) / 60
+        val POWER_THRESHOLDS_UA = listOf(500, 1250, 2500, 5000)
 
         fun frame(image: ByteArray, index: Int): ByteArray {
             require(image.size == SIZE && index in 0 until COUNT)
@@ -27,9 +32,16 @@ class Panel(private val exchange: (ByteArray) -> ByteArray) {
 
     private fun command(vararg bytes: Int): ByteArray {
         val result = exchange(ByteArray(bytes.size) { bytes[it].toByte() })
+        if (bytes[0] == 0xB5 && bytes[1] == 1) {
+            log("Power_Status reply=${hex(result)}")
+            if (result.size >= 2) onPowerStatus(result[1].toInt() and 255)
+        }
         check(result.isNotEmpty()) { "SIC4310 沒有回應" }
         return result
     }
+
+    private fun hex(bytes: ByteArray) =
+        bytes.joinToString(" ") { "%02X".format(it) }.ifEmpty { "(empty)" }
 
     private fun read(register: Int): Int {
         val reply = command(0xB5, register)
@@ -78,14 +90,19 @@ class Panel(private val exchange: (ByteArray) -> ByteArray) {
             val reply = command(0xB2, 0)
             val status = reply[0].toInt() and 255
             check(isAck(status) || (status and 0x80 != 0 && status and 0x45 == 0)) {
+                log("packet=${index + 1}/$COUNT RxRU error=${hex(reply)}")
                 "第 ${index + 1} 包 MCU 回應錯誤 %02X".format(status)
             }
             if (status and 0x80 == 0 || status and 2 == 0) {
                 val data = reply.drop(1).map { it.toInt() and 255 }
-                check(0x1F !in data) { "第 ${index + 1} 包 MCU 校驗失敗" }
-                if (0x2E in data) return
+                if (0x1F in data || 0x2E in data) {
+                    log("packet=${index + 1}/$COUNT STM8 reply=${hex(reply)}")
+                    check(0x1F !in data) { "第 ${index + 1} 包 MCU 校驗失敗" }
+                    return
+                }
             }
             if (status and 0x80 != 0 && status and 0x38 != 0) {
+                log("packet=${index + 1}/$COUNT RxRU power warning=${hex(reply)}")
                 waitForPowerReady(2_000, "第 ${index + 1} 包")
             }
             check(System.nanoTime() < deadline) { "第 ${index + 1} 包 MCU 未確認，請移開手機後重試" }
@@ -93,8 +110,9 @@ class Panel(private val exchange: (ByteArray) -> ByteArray) {
         }
     }
 
-    fun send(image: ByteArray, update: (Int, String) -> Unit) {
+    fun send(image: ByteArray, powerLevel: Int? = null, update: (Int, String) -> Unit) {
         require(image.size == SIZE)
+        require(powerLevel == null || powerLevel in POWER_THRESHOLDS_UA.indices)
         update(0, "檢查面板電源")
         read(1)
         command(0xB4, 255)
@@ -104,9 +122,32 @@ class Panel(private val exchange: (ByteArray) -> ByteArray) {
         write(8, direction)
         write(9, mode)
         write(14, 1)
-        write(13, 1)
+        runCatching { read(0x0D) }.onSuccess { config ->
+            val level = (config shr 4) and 0x03
+            val bits = level.toString(2).padStart(2, '0')
+            val thresholdUa = POWER_THRESHOLDS_UA[level]
+            val powerCheckEnabled = config and 0x04 != 0
+            log("Peripheral_Config before LDO setup=%02X PW_LV=%s threshold=%d µA PWCHK_EN=%d"
+                .format(config, bits, thresholdUa, if (powerCheckEnabled) 1 else 0))
+        }.onFailure { error ->
+            log("Peripheral_Config read failed: ${error.javaClass.simpleName}: ${error.message}")
+        }
+        if (powerLevel == null) {
+            write(0x0D, 1)
+        } else {
+            // Turn the LDO off before testing a fresh startup with power qualification enabled.
+            val config = (powerLevel shl 4) or 0x05
+            log("PW_LV test requested level=${powerLevel.toString(2).padStart(2, '0')} " +
+                "threshold=${POWER_THRESHOLDS_UA[powerLevel]} uA")
+            write(0x0D, config)
+            write(0x0D, config or 0x02)
+            val verified = read(0x0D)
+            log("PW_LV test Peripheral_Config readback=%02X".format(verified))
+            check((verified and 0x37) == (config or 0x02)) { "PW_LV 測試設定未生效" }
+        }
         val deadline = System.nanoTime() + 15_000_000_000L
-        while (read(1) and 0x10 == 0) {
+        val readyMask = if (powerLevel == null) 0x10 else 0x16 // SCAP, plus XVDD and reserve power in a test.
+        while ((read(1) and readyMask) != readyMask) {
             check(System.nanoTime() < deadline) { "電源未就緒，請調整手機位置" }
             Thread.sleep(20)
         }
@@ -148,6 +189,7 @@ class Panel(private val exchange: (ByteArray) -> ByteArray) {
         wake(direction and 0x76, mode and 0x76)
         update(0, "等待面板電力與 UART 就緒")
         waitForPowerReady(8_000, "傳送前")
+        var previousSendNs = 0L
         for (index in 0 until COUNT) {
             val limit = if (index == 2) 1000 else 100
             var polls = 0
@@ -155,28 +197,15 @@ class Panel(private val exchange: (ByteArray) -> ByteArray) {
                 check(++polls <= limit) { "第 ${index + 1} 包等待 GPIO7 逾時" }
                 Thread.sleep(5)
             }
+            val sentAt = System.nanoTime()
+            val gap = if (index == 0) "first" else "${(sentAt - previousSendNs) / 1_000_000L}ms"
+            previousSendNs = sentAt
+            log("packet=${index + 1}/$COUNT TxRU send gap=$gap")
             val response = exchange(frame(image, index))
+            log("packet=${index + 1}/$COUNT TxRU reply=${hex(response)}")
             val status = response.firstOrNull()?.toInt()?.and(255)
             check(status != null && (isAck(status) || isPowerFault(status))) {
                 "第 ${index + 1} 包回應 " + response.joinToString(" ") { "%02X".format(it) }
-            var retries = 0
-            while (true) {
-                val response = exchange(frame(image, index))
-                val status = response.firstOrNull()?.toInt()?.and(255)
-                if (status == 0x1A || status == 0x0A) break
-
-                // 收到 0x90 等 XVDD_DROP (bit 4) 時，清除旗標並等待電源恢復後重試
-                if (status != null && (status and 0x10) != 0 && ++retries <= 5) {
-                    command(0xB4, 255) // Clear_Flag
-                    val waitEnd = System.nanoTime() + 1_000_000_000L
-                    while (read(1) and 0x10 == 0 && System.nanoTime() < waitEnd) {
-                        Thread.sleep(10)
-                    }
-                    continue
-                }
-                error(
-                    "第 ${index + 1} 包回應 " + response.joinToString(" ") { "%02X".format(it) }
-                )
             }
             // Power errors may still mean the data was forwarded to the MCU.
             // Wait for its acknowledgement, never resend an ambiguous packet.

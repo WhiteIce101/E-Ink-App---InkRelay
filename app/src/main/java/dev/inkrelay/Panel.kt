@@ -210,7 +210,16 @@ class Panel(
             // Power errors may still mean the data was forwarded to the MCU.
             // Wait for its acknowledgement, never resend an ambiguous packet.
             if (isPowerFault(status)) waitForPowerReady(2_000, "第 ${index + 1} 包")
+            val isFinalPacket = index == COUNT - 1
+            if (isFinalPacket) {
+                log("UART handoff checkpoint: waiting for final STM8 NFC ACK (packet=$COUNT/$COUNT)")
+            }
             waitForPacketAck(index)
+            if (isFinalPacket) {
+                val elapsedMs = (System.nanoTime() - sentAt) / 1_000_000L
+                log("UART handoff checkpoint: final STM8 NFC ACK received after ${elapsedMs}ms (packet=$COUNT/$COUNT)")
+                log("UART handoff check: with DONE-enabled STM8 firmware, check MB1779B LD2 or ChirpStack for DONE")
+            }
             update(index + 1, "傳送中，請保持手機貼近線圈")
         }
     }
